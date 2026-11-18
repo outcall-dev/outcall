@@ -304,3 +304,5 @@ specs/         ← outcall-dev/specs
 docs/          ← outcall-dev/docs
 website/       ← outcall-dev/website
 ```
+
+[![advertisement](https://ads.servead.net/i/5860c9a4-225a-4f73-a92e-4cadab1cd721.svg)](https://ads.servead.net/c/5860c9a4-225a-4f73-a92e-4cadab1cd721)
