@@ -18,8 +18,13 @@ use serde::Serialize;
 use tracing::{debug, info};
 
 use outcall_api::{
-    CheckinData, DEFAULT_AGENT_SOCKET, PermissionRequest, UNREACHABLE_EXIT_CODE, Verdict,
+    AGENT_SOCKET_CONTAINER_PATH, CheckinData, PermissionRequest, UNREACHABLE_EXIT_CODE, Verdict,
 };
+
+/// Where the shim reaches outcalld: the path outcalld bind-mounts the agent
+/// socket to inside managed containers (S005-FR-001). The host-side default,
+/// `DEFAULT_AGENT_SOCKET`, does not exist inside the container.
+const AGENT_SOCKET: &str = AGENT_SOCKET_CONTAINER_PATH;
 
 use api_client::{post_json, request_timeout_from_env, verify_socket_reachable};
 use heartbeat::{Heartbeat, HeartbeatExit, receive_exit};
@@ -56,19 +61,14 @@ async fn run() -> Result<ExitCode> {
     }
 
     let request_timeout = request_timeout_from_env()?;
-    tokio::time::timeout(
-        request_timeout,
-        verify_socket_reachable(DEFAULT_AGENT_SOCKET),
-    )
-    .await
-    .context("socket reachability check timed out")?
-    .context(format!(
-        "agent socket not reachable at {DEFAULT_AGENT_SOCKET}"
-    ))?;
+    tokio::time::timeout(request_timeout, verify_socket_reachable(AGENT_SOCKET))
+        .await
+        .context("socket reachability check timed out")?
+        .context(format!("agent socket not reachable at {AGENT_SOCKET}"))?;
 
     let checkin: CheckinData = tokio::time::timeout(
         request_timeout,
-        post_json(DEFAULT_AGENT_SOCKET, "/v1/checkin", &Empty {}, None),
+        post_json(AGENT_SOCKET, "/v1/checkin", &Empty {}, None),
     )
     .await
     .context("check-in timed out — outcalld unreachable")?
@@ -76,7 +76,7 @@ async fn run() -> Result<ExitCode> {
     info!(component = "shim", container_id = %checkin.container_id, "registered with outcalld");
 
     let invocation = parse_invocation(&args[1..])?;
-    let mut heartbeat = Heartbeat::start(DEFAULT_AGENT_SOCKET.to_string(), request_timeout);
+    let mut heartbeat = Heartbeat::start(AGENT_SOCKET.to_string(), request_timeout);
     heartbeat.install_sigterm_handler()?;
 
     let permission = PermissionRequest {
@@ -87,7 +87,7 @@ async fn run() -> Result<ExitCode> {
     let verdict_future = tokio::time::timeout(
         request_timeout,
         post_json::<_, Verdict>(
-            DEFAULT_AGENT_SOCKET,
+            AGENT_SOCKET,
             "/v1/permissions/check",
             &permission,
             Some(&checkin.session_token),
@@ -183,3 +183,14 @@ fn print_static_output(args: &[String]) -> bool {
 
 #[derive(Serialize)]
 struct Empty {}
+
+#[cfg(test)]
+mod socket_path_tests {
+    use super::AGENT_SOCKET;
+
+    #[test]
+    fn shim_dials_the_path_outcalld_mounts_into_containers() {
+        assert_eq!(AGENT_SOCKET, outcall_api::AGENT_SOCKET_CONTAINER_PATH);
+        assert_ne!(AGENT_SOCKET, outcall_api::DEFAULT_HOST_SOCKET);
+    }
+}
