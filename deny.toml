@@ -22,7 +22,16 @@ feature-depth = 1
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
+# Each exception names an advisory with no available fix. Remove it once the
+# migration it describes lands; vulnerabilities are never listed here.
 ignore = [
+    # unsafe-libyaml (via serde_yaml) is archived. Replacing serde_yaml changes
+    # the rule and recipe YAML parser, which needs a spec and security review.
+    { id = "RUSTSEC-2024-0449", reason = "unmaintained, no fixed release; serde_yaml replacement pending security review" },
+    # chrono is pulled in only by cel's default `chrono` feature (CEL
+    # timestamp/duration). Dropping it narrows the rule language, which needs a
+    # spec decision first.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no fixed release; cel chrono feature removal pending spec decision" },
 ]
 
 # ─── Licenses ──────────────────────────────────────────────────────────────────
