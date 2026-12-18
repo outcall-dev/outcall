@@ -147,6 +147,14 @@ pub(super) fn request_body_length(
     {
         return Err(RequestError::UnsupportedFraming);
     }
+    // Hop-by-hop stripping removes every header the Connection field names.
+    // Nominating Content-Length or Host would forward the body unframed (so
+    // the upstream parses it as a request policy never saw) or drop the
+    // authority policy evaluated. RFC 9110 §7.6.1 forbids both.
+    let connection_tokens = connection_header_tokens(headers);
+    if connection_tokens.contains("content-length") || connection_tokens.contains("host") {
+        return Err(RequestError::UnsupportedFraming);
+    }
     let mut values = header_values(headers, "content-length");
     let Some(value) = values.next() else {
         return Ok(0);
@@ -330,6 +338,27 @@ mod tests {
             10
         )
         .is_err());
+    }
+
+    #[test]
+    fn connection_cannot_nominate_framing_or_host_headers() {
+        for nominated in ["content-length", "Host", "close, Content-Length"] {
+            let headers = vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("Content-Length".to_string(), "5".to_string()),
+                ("Connection".to_string(), nominated.to_string()),
+            ];
+            assert_eq!(
+                request_body_length(&headers, 10),
+                Err(RequestError::UnsupportedFraming),
+                "Connection: {nominated}"
+            );
+        }
+        let keep_alive = vec![
+            ("Content-Length".to_string(), "5".to_string()),
+            ("Connection".to_string(), "keep-alive, x-trace".to_string()),
+        ];
+        assert_eq!(request_body_length(&keep_alive, 10), Ok(5));
     }
 
     #[test]

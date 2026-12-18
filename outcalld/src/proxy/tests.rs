@@ -203,3 +203,38 @@ async fn restricted_upstream_addresses_require_explicit_opt_in() {
         vec!["127.0.0.1:443".parse().unwrap()]
     );
 }
+
+#[tokio::test]
+async fn connection_nominated_content_length_is_rejected_before_upstream() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    let yaml = r#"version: "1"
+rules:
+  - id: allow-post-a-only
+    condition: 'http.host == "127.0.0.1" && http.method == "POST" && http.path == "/a"'
+    action: allow
+    egress:
+      mode: proxy
+      allow_private_ips: true
+"#;
+    let (_directory, rules) = rule_engine(Some(yaml));
+    let (proxy, address) = start_test_proxy(rules).await;
+    // Without Content-Length, an upstream would read this body as a second
+    // request that policy never evaluated.
+    let smuggled = format!("GET /admin HTTP/1.1\r\nHost: {upstream_address}\r\n\r\n");
+    let request = format!(
+        "POST http://{upstream_address}/a HTTP/1.1\r\nHost: {upstream_address}\r\nContent-Length: {}\r\nConnection: content-length\r\n\r\n{smuggled}",
+        smuggled.len()
+    );
+
+    let response = send_proxy_request(address, request.as_bytes()).await;
+
+    assert!(
+        response.starts_with(b"HTTP/1.1 400 "),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    let accepted = tokio::time::timeout(Duration::from_millis(200), upstream.accept()).await;
+    assert!(accepted.is_err(), "proxy must not contact the upstream");
+    proxy.shutdown().await;
+}
