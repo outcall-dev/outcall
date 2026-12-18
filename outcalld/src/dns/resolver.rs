@@ -2,7 +2,9 @@ use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Context, Result};
 use hickory_net::runtime::TokioRuntimeProvider;
-use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::config::{
+    NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts, ServerOrderingStrategy,
+};
 use hickory_resolver::TokioResolver;
 use tracing::warn;
 
@@ -24,10 +26,17 @@ pub(super) fn build(upstreams: &[SocketAddr]) -> Result<TokioResolver> {
     let name_servers = effective.iter().copied().map(name_server_config).collect();
     let config = ResolverConfig::from_parts(None, vec![], name_servers);
     let mut options = ResolverOpts::default();
+    // outcalld owns caching so `dns flush` and rule reloads take effect
+    // immediately (S007-FR-018).
     options.cache_size = 0;
     options.ndots = 0;
+    // Answer only from the configured upstreams, never the host's hosts file
+    // (S007-FR-011), and try them in the order given (S007-FR-014).
+    options.use_hosts_file = ResolveHosts::Never;
+    options.server_ordering_strategy = ServerOrderingStrategy::UserProvidedOrder;
 
     TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
+        .with_options(options)
         .build()
         .map_err(|error| anyhow::anyhow!("DNS resolver build failed: {error}"))
 }
@@ -77,6 +86,22 @@ pub fn container_resolv_conf(gateway_ip: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn upstream_resolver_applies_outcall_options() {
+        let resolver = build(&["127.0.0.1:53".parse().unwrap()]).unwrap();
+        let options = resolver.options();
+        // outcalld keeps its own flushable cache (S007-FR-018).
+        assert_eq!(options.cache_size, 0);
+        assert_eq!(options.ndots, 0);
+        // Answers come from the configured upstreams only (S007-FR-011).
+        assert_eq!(options.use_hosts_file, ResolveHosts::Never);
+        // Upstreams are tried in the configured order (S007-FR-014).
+        assert_eq!(
+            options.server_ordering_strategy,
+            ServerOrderingStrategy::UserProvidedOrder
+        );
+    }
+
     use super::*;
 
     #[test]
