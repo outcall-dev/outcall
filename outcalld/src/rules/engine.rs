@@ -93,13 +93,7 @@ impl RuleEngine {
             file: None,
             logged: false,
         };
-        let cel_ctx = match build_cel_context(ctx) {
-            Ok(context) => context,
-            Err(error) => {
-                warn!(%error, "failed to construct CEL context; request blocked");
-                return result;
-            }
-        };
+        let cel_ctx = build_cel_context(ctx);
 
         for rule in &rule_set.rules {
             // Surface CEL runtime errors at warn! so an operator notices a
@@ -281,12 +275,7 @@ impl RuleEngine {
         match cel_interpreter::Program::compile(expr) {
             Err(e) => (false, Some(format!("CEL parse error: {e}"))),
             Ok(prog) => {
-                let cel_ctx = match build_cel_context(ctx) {
-                    Ok(context) => context,
-                    Err(error) => {
-                        return (false, Some(format!("CEL context error: {error}")));
-                    }
-                };
+                let cel_ctx = build_cel_context(ctx);
                 match prog.execute(&cel_ctx) {
                     Ok(Value::Bool(b)) => (b, None),
                     Ok(other) => (
@@ -304,7 +293,11 @@ impl RuleEngine {
 
 /// Build a CEL evaluation context from the API EvalContext.
 /// Absent namespaces are injected with zero values (FR-005.f).
-fn build_cel_context(ctx: &EvalContext) -> std::result::Result<CelCtx<'static>, String> {
+///
+/// Construction is infallible: every namespace is a prebuilt `Value`. Should a
+/// future `cel` release make insertion fallible, callers must block the
+/// request (fail closed) rather than evaluate a partial context.
+fn build_cel_context(ctx: &EvalContext) -> CelCtx<'static> {
     let mut cel = CelCtx::default();
 
     let net = ctx.network.as_ref().cloned().unwrap_or_default();
@@ -314,20 +307,14 @@ fn build_cel_context(ctx: &EvalContext) -> std::result::Result<CelCtx<'static>, 
     let run = ctx.run.as_ref().cloned().unwrap_or_default();
     let agent = ctx.agent.as_ref().cloned().unwrap_or_default();
 
-    cel.add_variable("network", network_value(&net))
-        .map_err(|error| error.to_string())?;
-    cel.add_variable("http", http_value(&http))
-        .map_err(|error| error.to_string())?;
-    cel.add_variable("dns", dns_value(&dns))
-        .map_err(|error| error.to_string())?;
-    cel.add_variable("docker", docker_value(&docker))
-        .map_err(|error| error.to_string())?;
-    cel.add_variable("run", run_value(&run))
-        .map_err(|error| error.to_string())?;
-    cel.add_variable("agent", agent_value(&agent))
-        .map_err(|error| error.to_string())?;
+    cel.add_variable_from_value("network", network_value(&net));
+    cel.add_variable_from_value("http", http_value(&http));
+    cel.add_variable_from_value("dns", dns_value(&dns));
+    cel.add_variable_from_value("docker", docker_value(&docker));
+    cel.add_variable_from_value("run", run_value(&run));
+    cel.add_variable_from_value("agent", agent_value(&agent));
 
-    Ok(cel)
+    cel
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

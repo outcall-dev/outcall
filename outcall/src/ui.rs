@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 mod bridge;
 mod http;
 
+use crate::connection_limit::ConnectionLimiter;
 use crate::daemon_client::{daemon_exec_socket_ready, daemon_requests_via_exec};
 use bridge::{BridgeBackend, bridge_connection};
 
@@ -90,7 +91,7 @@ pub(crate) fn cmd_ui(socket: &str, port: u16, auto_open: bool) -> Result<()> {
     }
 
     let token = Arc::new(token);
-    let active_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let limiter = ConnectionLimiter::new(MAX_ACTIVE_CONNECTIONS);
 
     for stream in listener.incoming() {
         let mut stream = match stream {
@@ -100,14 +101,7 @@ pub(crate) fn cmd_ui(socket: &str, port: u16, auto_open: bool) -> Result<()> {
                 continue;
             }
         };
-        if active_connections
-            .fetch_update(
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-                |active| (active < MAX_ACTIVE_CONNECTIONS).then_some(active + 1),
-            )
-            .is_err()
-        {
+        let Some(permit) = limiter.try_acquire() else {
             if let Err(error) = http::write_plain_response(
                 &mut stream,
                 503,
@@ -117,26 +111,17 @@ pub(crate) fn cmd_ui(socket: &str, port: u16, auto_open: bool) -> Result<()> {
                 eprintln!("failed to write dashboard capacity response: {error:#}");
             }
             continue;
-        }
+        };
         let target = backend.clone();
         let tok = Arc::clone(&token);
-        let active = Arc::clone(&active_connections);
         std::thread::spawn(move || {
-            let _permit = ConnectionPermit(active);
+            let _permit = permit;
             if let Err(e) = bridge_connection(stream, &target, port, &tok) {
                 eprintln!("bridge error: {e}");
             }
         });
     }
     Ok(())
-}
-
-struct ConnectionPermit(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-impl Drop for ConnectionPermit {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
 }
 
 fn open_in_browser(url: &str) -> Result<()> {

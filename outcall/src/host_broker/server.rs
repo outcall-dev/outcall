@@ -1,10 +1,10 @@
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 
+use crate::connection_limit::ConnectionLimiter;
 use crate::daemon_client::Response;
 
 use super::http::write_json as write_http_json;
@@ -95,42 +95,6 @@ impl ServerState {
             auth_token: Arc::from(auth_token),
             limiter: ConnectionLimiter::new(MAX_ACTIVE_CONNECTIONS),
         }
-    }
-}
-
-#[derive(Clone)]
-struct ConnectionLimiter {
-    active: Arc<AtomicUsize>,
-    limit: usize,
-}
-
-impl ConnectionLimiter {
-    fn new(limit: usize) -> Self {
-        Self {
-            active: Arc::new(AtomicUsize::new(0)),
-            limit,
-        }
-    }
-
-    fn try_acquire(&self) -> Option<ConnectionPermit> {
-        self.active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < self.limit).then_some(active + 1)
-            })
-            .ok()?;
-        Some(ConnectionPermit {
-            active: Arc::clone(&self.active),
-        })
-    }
-}
-
-struct ConnectionPermit {
-    active: Arc<AtomicUsize>,
-}
-
-impl Drop for ConnectionPermit {
-    fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -232,20 +196,5 @@ where
         })
     {
         eprintln!("failed to start host broker request worker: {error}");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn connection_limiter_releases_capacity() {
-        let limiter = ConnectionLimiter::new(1);
-        let permit = limiter.try_acquire().expect("first permit");
-
-        assert!(limiter.try_acquire().is_none());
-        drop(permit);
-        assert!(limiter.try_acquire().is_some());
     }
 }
