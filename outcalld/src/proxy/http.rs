@@ -341,6 +341,12 @@ mod tests {
     }
 
     #[test]
+    fn idn_hosts_use_the_same_punycode_form_as_dns() {
+        let target = parse_absolute_http_uri("http://B\u{fc}cher.Example/").unwrap();
+        assert_eq!(target.host, "xn--bcher-kva.example");
+    }
+
+    #[test]
     fn connection_cannot_nominate_framing_or_host_headers() {
         for nominated in ["content-length", "Host", "close, Content-Length"] {
             let headers = vec![

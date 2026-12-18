@@ -273,11 +273,7 @@ impl RequestHandler for DnsHandler {
         };
 
         let query = request_info.query;
-        let hostname = query
-            .name()
-            .to_string()
-            .trim_end_matches('.')
-            .to_lowercase();
+        let hostname = query_hostname(query.name());
         let record_type = query.query_type();
         let record_type_name = format!("{record_type:?}").to_ascii_uppercase();
         let source = request_info.src;
@@ -426,6 +422,11 @@ impl RequestHandler for DnsHandler {
     }
 }
 
+/// The name rules see as `dns.query`: lowercase, without the trailing dot.
+fn query_hostname(name: &hickory_proto::rr::Name) -> String {
+    name.to_ascii().trim_end_matches('.').to_ascii_lowercase()
+}
+
 /// Returns NXDOMAIN or NOERROR when the upstream gave an authoritative
 /// "no records" answer. Every other failure stays SERVFAIL.
 fn upstream_negative_code(error: &NetError) -> Option<ResponseCode> {
@@ -465,6 +466,16 @@ mod tests {
             ttl,
             RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
         )
+    }
+
+    #[test]
+    fn query_hostname_matches_the_proxy_host_form() {
+        // The proxy derives http.host with the url crate, which keeps IDNs in
+        // punycode, so DNS must too or one rule matches only one path.
+        let idn = Name::from_ascii("xn--bcher-kva.Example.").unwrap();
+        assert_eq!(query_hostname(&idn), "xn--bcher-kva.example");
+        let plain = Name::from_ascii("API.Anthropic.com.").unwrap();
+        assert_eq!(query_hostname(&plain), "api.anthropic.com");
     }
 
     #[test]
