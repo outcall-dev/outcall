@@ -243,12 +243,33 @@ fn validate_regular_file(path: &Path, metadata: &std::fs::Metadata) -> Result<()
 
 #[cfg(unix)]
 pub fn secure_runtime_dir(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let metadata = std::fs::symlink_metadata(path)
         .with_context(|| format!("failed to stat {}", path.display()))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         anyhow::bail!("{} must be a real directory, not a symlink", path.display());
+    }
+    // Never take over a directory other users share or control: chmodding
+    // /tmp would break the host, and a directory another user owns lets them
+    // replace the sockets and files placed in it.
+    let mode = metadata.permissions().mode();
+    if mode & 0o1002 != 0 {
+        anyhow::bail!(
+            "refusing to use shared directory {} (mode {:o}) for Outcall runtime files; \
+             choose a dedicated directory such as /tmp/outcall",
+            path.display(),
+            mode & 0o7777
+        );
+    }
+    let owner = metadata.uid();
+    let current = nix::unistd::geteuid().as_raw();
+    if owner != current {
+        anyhow::bail!(
+            "{} is owned by uid {owner}, not the current user (uid {current}); \
+             remove it or choose another directory",
+            path.display()
+        );
     }
     let mut permissions = metadata.permissions();
     permissions.set_mode(0o700);
@@ -286,6 +307,65 @@ pub fn secure_runtime_file(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_dir_refuses_shared_directories_without_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Like /tmp: sticky and world-writable. `--socket /tmp/x.sock` must not
+        // turn the host's /tmp into a private directory.
+        for shared_mode in [0o1777, 0o777] {
+            let root = tempfile::tempdir().unwrap();
+            let shared = root.path().join("shared");
+            std::fs::create_dir(&shared).unwrap();
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(shared_mode))
+                .unwrap();
+
+            let error = secure_runtime_dir(&shared).unwrap_err().to_string();
+
+            assert!(error.contains("shared directory"), "{error}");
+            assert_eq!(mode_of(&shared), shared_mode);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_dir_tightens_a_directory_the_caller_owns() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let private = root.path().join("outcall");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        secure_runtime_dir(&private).unwrap();
+
+        assert_eq!(mode_of(&private), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_dir_refuses_a_directory_owned_by_another_user() {
+        // Only root can create a directory owned by someone else.
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let foreign = root.path().join("outcall");
+        std::fs::create_dir(&foreign).unwrap();
+        std::os::unix::fs::chown(&foreign, Some(65_534), Some(65_534)).unwrap();
+
+        let error = secure_runtime_dir(&foreign).unwrap_err().to_string();
+
+        assert!(error.contains("owned by uid 65534"), "{error}");
+    }
 
     #[cfg(unix)]
     #[test]
