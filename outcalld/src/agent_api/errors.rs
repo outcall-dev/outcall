@@ -40,6 +40,8 @@ pub enum AgentApiError {
     SessionContainerMismatch,
     #[error("agent session capacity reached")]
     SessionCapacity,
+    #[error("too many pending rule requests for this container")]
+    RuleRequestQuota,
     #[error("rule request not found")]
     RuleRequestNotFound,
     #[error("{0}")]
@@ -63,7 +65,7 @@ impl AgentApiError {
             Self::MalformedRequest(_) => StatusCode::BAD_REQUEST,
             Self::InvalidRequest(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::RequestBodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+            Self::RateLimited { .. } | Self::RuleRequestQuota => StatusCode::TOO_MANY_REQUESTS,
             Self::RuleRequestNotFound => StatusCode::NOT_FOUND,
             Self::PeerIdentificationTimeout
             | Self::PeerIdentificationBusy

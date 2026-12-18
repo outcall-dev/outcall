@@ -15,6 +15,15 @@ const MAX_REQUESTS: usize = 10_000;
 const MAX_RULE_FILE_BYTES: usize = 65_536;
 const MAX_CONTAINER_ID_BYTES: usize = 128;
 const MAX_REASON_BYTES: usize = 1_024;
+/// Pending requests one container may hold. The queue is shared by every
+/// container, so without a per-container bound one untrusted agent could
+/// fill it and lock every other agent out of submitting.
+pub(crate) const MAX_PENDING_PER_CONTAINER: usize = 16;
+
+/// The submitting container already has its maximum pending requests.
+#[derive(Debug, thiserror::Error)]
+#[error("container already has {MAX_PENDING_PER_CONTAINER} pending rule requests")]
+pub struct PendingQuotaExceeded;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -126,6 +135,16 @@ impl RuleRequestManager {
         let mut guard = self.requests.lock().await;
         if guard.contains_key(&id) {
             anyhow::bail!("duplicate generated rule request ID {id}");
+        }
+        let pending_for_container = guard
+            .values()
+            .filter(|existing| {
+                existing.status == RuleRequestStatus::Pending
+                    && existing.container_id == entry.container_id
+            })
+            .count();
+        if pending_for_container >= MAX_PENDING_PER_CONTAINER {
+            return Err(PendingQuotaExceeded.into());
         }
         let mut next = guard.clone();
         let pruned = make_room_for_insert(&mut next);
@@ -279,6 +298,46 @@ rules:
             status,
             reason: None,
         }
+    }
+
+    fn entry_for(container_id: &str) -> RuleRequestEntry {
+        RuleRequestEntry {
+            container_id: container_id.to_string(),
+            ..valid_entry(RuleRequestStatus::Pending)
+        }
+    }
+
+    #[tokio::test]
+    async fn one_container_cannot_fill_the_shared_queue() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = RuleRequestManager::new(root.path().join("requests.json")).unwrap();
+        let flooding = "aaaaaaaaaaaaaaaa";
+        for index in 0..MAX_PENDING_PER_CONTAINER {
+            manager
+                .insert(format!("rr-{index:012x}"), entry_for(flooding))
+                .await
+                .unwrap();
+        }
+
+        let error = manager
+            .insert("rr-0000000000ff".to_string(), entry_for(flooding))
+            .await
+            .unwrap_err();
+        assert!(
+            error.downcast_ref::<PendingQuotaExceeded>().is_some(),
+            "{error:#}"
+        );
+
+        // Other containers are unaffected, and resolving a request frees a slot.
+        manager
+            .insert("rr-0000000000fe".to_string(), entry_for("bbbbbbbbbbbbbbbb"))
+            .await
+            .unwrap();
+        manager.reject("rr-000000000000", None).await.unwrap();
+        manager
+            .insert("rr-0000000000fd".to_string(), entry_for(flooding))
+            .await
+            .unwrap();
     }
 
     #[test]

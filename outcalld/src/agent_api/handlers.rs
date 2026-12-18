@@ -200,6 +200,13 @@ pub(super) async fn rule_request_submit(
     };
 
     if let Err(error) = state.rule_requests.insert(request_id, entry).await {
+        if error
+            .downcast_ref::<super::rule_requests::PendingQuotaExceeded>()
+            .is_some()
+        {
+            warn!(container_id = %container.id, "rule submit: pending request quota reached");
+            return AgentApiError::RuleRequestQuota.into_response();
+        }
         error!(%error, "rule submit: failed to persist request");
         return AgentApiError::Internal("failed to persist rule request").into_response();
     }
