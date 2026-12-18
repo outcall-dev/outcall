@@ -7,8 +7,9 @@
 //!   2. Allowed query  — rule matches → forwarded to upstream → A/AAAA answer.
 //!   3. mDNS block     — .local query → NXDOMAIN without rule eval (FR-033).
 //!   4. Cache hit      — second query for same name → served from cache.
-//!   5. Cache TTL expiry — cached entry past TTL → re-resolved.
-//!   6. Rebinding warn  — hostname resolves to private IP → warning log.
+//!   5. Upstream NXDOMAIN / NODATA — relayed as NXDOMAIN / empty NOERROR.
+//!   6. Upstream SERVFAIL — stays SERVFAIL (FR-015).
+//!   7. Restricted answer — private address removed → SERVFAIL (FR-034).
 //!
 //! Linux-only (dns module is Linux-gated).
 
@@ -68,6 +69,8 @@ const DNS_FLAGS_RD: u16 = 0x0100; // Recursion Desired
 const RCODE_NXDOMAIN: u8 = 3;
 const RCODE_NOERROR: u8 = 0;
 const RCODE_REFUSED: u8 = 5;
+const RCODE_SERVFAIL: u8 = 2;
+const QTYPE_AAAA: u16 = 28;
 const QTYPE_A: u16 = 1;
 
 /// Assert that a DNS response has NOERROR rcode and return the answer count.
@@ -131,6 +134,58 @@ fn build_dns_a_response(request: &[u8]) -> Vec<u8> {
     response.extend_from_slice(&[93, 184, 216, 34]);
     response
 }
+
+/// Mock upstream reply shapes for negative and restricted answers.
+#[derive(Clone, Copy)]
+enum MockAnswer {
+    /// NOERROR with one A record for the given address.
+    Address([u8; 4]),
+    /// The given response code with an empty answer section.
+    Empty(u8),
+}
+
+/// Serves every query until idle for 3 s; returns how many it answered.
+async fn spawn_scripted_dns_upstream(
+    answer: MockAnswer,
+) -> (SocketAddr, tokio::task::JoinHandle<usize>) {
+    let socket = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind scripted DNS upstream");
+    let address = socket.local_addr().expect("scripted DNS upstream address");
+    let task = tokio::spawn(async move {
+        let mut served = 0;
+        let mut buffer = [0_u8; 2_048];
+        while let Ok(Ok((length, peer))) =
+            tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buffer)).await
+        {
+            served += 1;
+            let mut response = build_dns_a_response(&buffer[..length]);
+            let answer_bytes = response.len() - 4..;
+            match answer {
+                MockAnswer::Address(octets) => response[answer_bytes].copy_from_slice(&octets),
+                MockAnswer::Empty(rcode) => {
+                    // Drop the 16-byte answer record and zero ANCOUNT.
+                    response.truncate(response.len() - 16);
+                    response[6..8].copy_from_slice(&0_u16.to_be_bytes());
+                    response[3] = (response[3] & 0xf0) | rcode;
+                }
+            }
+            socket
+                .send_to(&response, peer)
+                .await
+                .expect("send scripted DNS response");
+        }
+        served
+    });
+    (address, task)
+}
+
+const ALLOW_ALL_DNS: &str = r#"version: "1"
+rules:
+  - id: allow-all
+    condition: 'dns.query != ""'
+    action: allow
+"#;
 
 async fn spawn_mock_dns_upstream() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let socket = UdpSocket::bind("127.0.0.1:0")
@@ -381,5 +436,62 @@ rules:
     assert_eq!(status.queries_allowed, 1, "should have 1 allowed query");
 
     upstream_task.await.expect("mock DNS upstream task");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn dns_upstream_nxdomain_is_relayed() {
+    let (_keep_dir, rules) = rule_engine_from_yaml(ALLOW_ALL_DNS);
+    let (upstream, _task) = spawn_scripted_dns_upstream(MockAnswer::Empty(RCODE_NXDOMAIN)).await;
+    let (server, addr) = spawn_dns_server_with_upstreams(rules, vec![upstream]).await;
+
+    let resp = dns_query(addr, "missing.example", QTYPE_A).await;
+    let (_, _, rcode, ancount) = parse_dns_header(&resp).expect("DNS header");
+
+    assert_eq!(rcode, RCODE_NXDOMAIN);
+    assert_eq!(ancount, 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn dns_upstream_nodata_is_relayed_as_empty_noerror() {
+    // An IPv4-only name has no AAAA records. musl's getaddrinfo fails the
+    // whole lookup if either the A or AAAA reply is SERVFAIL.
+    let (_keep_dir, rules) = rule_engine_from_yaml(ALLOW_ALL_DNS);
+    let (upstream, _task) = spawn_scripted_dns_upstream(MockAnswer::Empty(RCODE_NOERROR)).await;
+    let (server, addr) = spawn_dns_server_with_upstreams(rules, vec![upstream]).await;
+
+    let resp = dns_query(addr, "v4only.example", QTYPE_AAAA).await;
+    let (_, _, rcode, ancount) = parse_dns_header(&resp).expect("DNS header");
+
+    assert_eq!(rcode, RCODE_NOERROR);
+    assert_eq!(ancount, 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn dns_upstream_servfail_stays_servfail() {
+    let (_keep_dir, rules) = rule_engine_from_yaml(ALLOW_ALL_DNS);
+    let (upstream, _task) = spawn_scripted_dns_upstream(MockAnswer::Empty(RCODE_SERVFAIL)).await;
+    let (server, addr) = spawn_dns_server_with_upstreams(rules, vec![upstream]).await;
+
+    let resp = dns_query(addr, "broken.example", QTYPE_A).await;
+    let (_, _, rcode, _) = parse_dns_header(&resp).expect("DNS header");
+
+    assert_eq!(rcode, RCODE_SERVFAIL);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn dns_private_answer_without_opt_in_returns_servfail() {
+    let (_keep_dir, rules) = rule_engine_from_yaml(ALLOW_ALL_DNS);
+    let (upstream, _task) = spawn_scripted_dns_upstream(MockAnswer::Address([10, 0, 0, 7])).await;
+    let (server, addr) = spawn_dns_server_with_upstreams(rules, vec![upstream]).await;
+
+    let resp = dns_query(addr, "rebind.example", QTYPE_A).await;
+    let (_, _, rcode, ancount) = parse_dns_header(&resp).expect("DNS header");
+
+    assert_eq!(rcode, RCODE_SERVFAIL);
+    assert_eq!(ancount, 0);
     server.shutdown().await;
 }

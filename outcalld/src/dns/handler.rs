@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use hickory_net::runtime::Time;
+use hickory_net::{DnsError, NetError};
 use hickory_proto::op::{Header, HeaderCounts, MessageType, Metadata, OpCode, ResponseCode};
 use hickory_proto::rr::Record;
 use hickory_resolver::TokioResolver;
@@ -408,11 +409,36 @@ impl RequestHandler for DnsHandler {
                 )
                 .await
             }
-            Err(error) => {
-                warn!(%hostname, %error, "upstream DNS resolution failed; returning SERVFAIL");
-                response::send_servfail(request, response_handle).await
-            }
+            Err(error) => match upstream_negative_code(&error) {
+                // The upstream answered: the name does not exist, or has no
+                // records of this type. Relay that instead of SERVFAIL so
+                // IPv4-only names still resolve for musl clients (S007-FR-015).
+                Some(response_code) => {
+                    debug!(%hostname, %response_code, "upstream returned no records");
+                    response::send_upstream_negative(request, response_code, response_handle).await
+                }
+                None => {
+                    warn!(%hostname, %error, "upstream DNS resolution failed; returning SERVFAIL");
+                    response::send_servfail(request, response_handle).await
+                }
+            },
         }
+    }
+}
+
+/// Returns NXDOMAIN or NOERROR when the upstream gave an authoritative
+/// "no records" answer. Every other failure stays SERVFAIL.
+fn upstream_negative_code(error: &NetError) -> Option<ResponseCode> {
+    match error {
+        NetError::Dns(DnsError::NoRecordsFound(no_records))
+            if matches!(
+                no_records.response_code,
+                ResponseCode::NXDomain | ResponseCode::NoError
+            ) =>
+        {
+            Some(no_records.response_code)
+        }
+        _ => None,
     }
 }
 
