@@ -53,8 +53,15 @@ impl IdentityCache {
         state.healthy = false;
     }
 
-    pub(super) async fn record_container(&self, docker: &Docker, id: &str) -> Result<()> {
-        let Some((identity, addresses)) = inspect_managed_identity(docker, id).await? else {
+    /// Record a started container. Returns `false` when Docker no longer knows
+    /// the container (it was removed before its start event was handled).
+    pub(super) async fn record_container(&self, docker: &Docker, id: &str) -> Result<bool> {
+        let inspected = match inspect_managed_identity(docker, id).await {
+            Ok(inspected) => inspected,
+            Err(error) if is_not_found(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let Some((identity, addresses)) = inspected else {
             anyhow::bail!("container {id} is not managed by outcalld");
         };
         let mut state = self.state.write().await;
@@ -65,7 +72,7 @@ impl IdentityCache {
             state.entries.insert(address, identity.clone());
         }
         state.generation = state.generation.wrapping_add(1);
-        Ok(())
+        Ok(true)
     }
 
     pub(super) async fn remove_container(&self, id: &str, name: &str) {
@@ -151,6 +158,13 @@ fn extract_container_id_from_cgroup(content: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<operation::DockerOperationError>()
+        .and_then(operation::DockerOperationError::status_code)
+        == Some(404)
 }
 
 fn short_container_id(candidate: &str) -> Option<String> {
@@ -296,6 +310,24 @@ impl NetworkAddress for bollard::models::EndpointSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_404_counts_as_a_container_that_is_gone() {
+        let engine = |status_code| {
+            anyhow::Error::from(operation::DockerOperationError::Engine {
+                operation: "inspect managed container x".to_string(),
+                source: bollard::errors::Error::DockerResponseServerError {
+                    status_code,
+                    message: "test".to_string(),
+                },
+            })
+        };
+        assert!(is_not_found(&engine(404)));
+        assert!(!is_not_found(&engine(500)));
+        assert!(!is_not_found(&anyhow::anyhow!(
+            "not attached to declared network"
+        )));
+    }
 
     struct TestEndpoint {
         ipv4: Option<String>,

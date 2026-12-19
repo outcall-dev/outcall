@@ -48,6 +48,9 @@ pub(super) async fn watch(
             return;
         }
         identities.invalidate().await;
+        // Replay events from just before the snapshot: a container that dies
+        // between the snapshot and the subscription must still be removed.
+        let since = unix_seconds_now().saturating_sub(1);
         if let Err(error) = identities.refresh(&docker).await {
             warn!(%error, "Docker identity refresh failed; retrying in 5s");
             send_reset(&tx);
@@ -57,13 +60,7 @@ pub(super) async fn watch(
             continue;
         }
 
-        let mut filters = HashMap::new();
-        filters.insert("type", vec!["container"]);
-        filters.insert("label", vec!["managed-by=outcalld"]);
-        let mut stream = docker.events(Some(EventsOptions {
-            filters,
-            ..Default::default()
-        }));
+        let mut stream = docker.events(Some(container_events_options(since)));
 
         loop {
             let event = tokio::select! {
@@ -94,9 +91,15 @@ pub(super) async fn watch(
                         break;
                     }
                 };
-                if let Err(error) = identities.record_container(&docker, &container_id).await {
-                    warn!(%error, %container_id, "Docker identity update failed; reconnecting");
-                    break;
+                match identities.record_container(&docker, &container_id).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        info!(%container_id, "started container is already gone; nothing to record");
+                    }
+                    Err(error) => {
+                        warn!(%error, %container_id, "Docker identity update failed; reconnecting");
+                        break;
+                    }
                 }
                 continue;
             }
@@ -147,6 +150,24 @@ pub(super) async fn watch(
     }
 }
 
+fn container_events_options(since: u64) -> EventsOptions<&'static str> {
+    let mut filters = HashMap::new();
+    filters.insert("type", vec!["container"]);
+    filters.insert("label", vec!["managed-by=outcalld"]);
+    EventsOptions {
+        since: Some(since.to_string()),
+        until: None,
+        filters,
+    }
+}
+
+fn unix_seconds_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
+}
+
 async fn retry_delay(cancellation: &CancellationToken) -> bool {
     tokio::select! {
         _ = cancellation.cancelled() => false,
@@ -193,6 +214,18 @@ mod tests {
 
         assert!(lifecycle_identity(None).is_err());
         assert!(lifecycle_identity(Some(&EventActor::default())).is_err());
+    }
+
+    #[test]
+    fn subscription_replays_events_since_the_snapshot() {
+        let options = container_events_options(1_700_000_000);
+        assert_eq!(options.since.as_deref(), Some("1700000000"));
+        assert_eq!(options.until, None);
+        assert_eq!(options.filters.get("type"), Some(&vec!["container"]));
+        assert_eq!(
+            options.filters.get("label"),
+            Some(&vec!["managed-by=outcalld"])
+        );
     }
 
     #[tokio::test]
