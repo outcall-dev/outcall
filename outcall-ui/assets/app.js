@@ -203,6 +203,7 @@ function requestRuleCell(request) {
   const summary = document.createElement("summary");
   const contents = document.createElement("pre");
   summary.textContent = "Review YAML";
+  summary.setAttribute("aria-label", `Review YAML for rule request ${request.id}`);
   contents.textContent = request.rule_file;
   details.open = openReviews.has(request.id);
   details.addEventListener("toggle", () => {
@@ -224,12 +225,14 @@ function requestActions(request) {
   approve.dataset.requestId = request.id;
   approve.dataset.requestAction = "approve";
   approve.textContent = "Approve";
+  approve.setAttribute("aria-label", `Approve rule request ${request.id}`);
   const reject = document.createElement("button");
   reject.type = "button";
   reject.className = "button button-reject";
   reject.dataset.requestId = request.id;
   reject.dataset.requestAction = "reject";
   reject.textContent = "Reject";
+  reject.setAttribute("aria-label", `Reject rule request ${request.id}`);
   actions.append(approve, reject);
   cell.appendChild(actions);
   return cell;

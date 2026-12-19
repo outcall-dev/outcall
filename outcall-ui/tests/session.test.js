@@ -16,6 +16,10 @@ class FakeElement {
     this.listeners = new Map();
   }
 
+  setAttribute(name, value) {
+    this.attributes = { ...this.attributes, [name]: String(value) };
+  }
+
   addEventListener(name, callback) {
     this.listeners.set(name, callback);
   }
@@ -170,4 +174,7 @@ test("polling keeps an open rule-request review open", async () => {
 
   const after = findTag(harness.elements.get("requests-body"), "DETAILS");
   assert.equal(after.open, true);
+
+  const button = findTag(harness.elements.get("requests-body"), "BUTTON");
+  assert.equal(button.attributes["aria-label"], "Approve rule request req-1");
 });
