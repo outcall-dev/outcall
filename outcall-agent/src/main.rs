@@ -159,26 +159,27 @@ fn parse_verdict_result(
 }
 
 fn print_static_output(args: &[String]) -> bool {
-    if args
-        .iter()
-        .skip(1)
-        .any(|arg| arg == "--version" || arg == "-V")
-    {
-        println!("outcall-agent {}", env!("CARGO_PKG_VERSION"));
-        return true;
+    match static_output(args) {
+        Some(output) => {
+            println!("{output}");
+            true
+        }
+        None => false,
     }
-    if args
-        .iter()
-        .skip(1)
-        .any(|arg| arg == "--help" || arg == "-h")
-    {
-        println!(
+}
+
+/// The shim's own `--help`/`--version` output, only when the flag is the first
+/// argument. A flag later in the argument vector belongs to the requested
+/// program (`outcall df -h`) and must go through policy like any other call.
+fn static_output(args: &[String]) -> Option<String> {
+    match args.get(1).map(String::as_str) {
+        Some("--version" | "-V") => Some(format!("outcall-agent {}", env!("CARGO_PKG_VERSION"))),
+        Some("--help" | "-h") => Some(format!(
             "outcall-agent {}\n\nUsage:\n  outcall bash <program> [args...]\n  outcall exec <program> [args...]\n  outcall <program> [args...]\n  outcall fetch <url> [method]\n  outcall file <path>",
             env!("CARGO_PKG_VERSION")
-        );
-        return true;
+        )),
+        _ => None,
     }
-    false
 }
 
 #[derive(Serialize)]
@@ -192,5 +193,34 @@ mod socket_path_tests {
     fn shim_dials_the_path_outcalld_mounts_into_containers() {
         assert_eq!(AGENT_SOCKET, outcall_api::AGENT_SOCKET_CONTAINER_PATH);
         assert_ne!(AGENT_SOCKET, outcall_api::DEFAULT_HOST_SOCKET);
+    }
+}
+
+#[cfg(test)]
+mod static_output_tests {
+    use super::static_output;
+
+    fn argv(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn shim_flags_print_static_output() {
+        assert!(static_output(&argv(&["outcall", "--help"])).is_some());
+        assert!(static_output(&argv(&["outcall", "-h"])).is_some());
+        assert!(static_output(&argv(&["outcall", "--version"])).is_some());
+        assert!(static_output(&argv(&["outcall", "-V"])).is_some());
+    }
+
+    #[test]
+    fn program_flags_are_not_taken_as_shim_flags() {
+        for call in [
+            &["outcall", "df", "-h"][..],
+            &["outcall", "git", "--version"],
+            &["outcall", "sort", "-V", "versions.txt"],
+            &["outcall", "bash", "ls", "--help"],
+        ] {
+            assert_eq!(static_output(&argv(call)), None, "{call:?}");
+        }
     }
 }
