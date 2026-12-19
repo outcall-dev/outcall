@@ -141,9 +141,7 @@ pub(super) async fn rules_reload(State(state): State<AppState>) -> Json<ApiRespo
             rules_loaded,
             warnings,
         })),
-        Err(error) => Json(ApiResponse::err(format!(
-            "reload failed: {error}. Previous rules remain active."
-        ))),
+        Err(error) => Json(ApiResponse::err(reload_failure_message(&error))),
     }
 }
 
@@ -154,12 +152,29 @@ pub(super) async fn rule_test(
     Json(ApiResponse::ok(TestExpressionResult { result, error }))
 }
 
+fn reload_failure_message(error: &anyhow::Error) -> String {
+    format!("reload failed: {error:#}. Previous rules remain active.")
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::sync::Arc;
 
     use super::*;
     use crate::docker::DockerManager;
+
+    #[test]
+    fn reload_failure_reports_the_validation_details() {
+        let error = anyhow::anyhow!("undefined definition reference \"$is_mirror\"")
+            .context("CEL parse error in rule \"allow-apt\" (rules.yaml)");
+        let message = reload_failure_message(&error);
+        assert!(message.contains("allow-apt"), "{message}");
+        assert!(message.contains("$is_mirror"), "{message}");
+        assert!(
+            message.ends_with("Previous rules remain active."),
+            "{message}"
+        );
+    }
 
     #[tokio::test]
     async fn base_table_replacement_revokes_tracked_grants_first() {

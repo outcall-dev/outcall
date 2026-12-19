@@ -34,7 +34,7 @@ pub(super) async fn table_active() -> Result<bool, BridgeError> {
         "inspect Outcall nftables table",
     )
     .await
-    .map_err(|error| BridgeError::Nftables(error.to_string()))?;
+    .map_err(|error| BridgeError::Nftables(command_error(&error)))?;
     if output.status.success() {
         return Ok(true);
     }
@@ -106,7 +106,30 @@ async fn run_policy(ruleset: &str) -> Result<(), BridgeError> {
     Ok(())
 }
 
+/// Describe a failure to run `nft`, keeping the install or privilege hint
+/// when the cause is a spawn error under added context.
+fn command_error(error: &anyhow::Error) -> String {
+    match error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+    {
+        Some(io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            spawn_error_message(io)
+        }
+        _ => format!("{error:#}"),
+    }
+}
+
 fn spawn_error(error: std::io::Error) -> String {
+    spawn_error_message(&error)
+}
+
+fn spawn_error_message(error: &std::io::Error) -> String {
     match error.kind() {
         std::io::ErrorKind::NotFound => "nft command not found; install nftables".to_string(),
         std::io::ErrorKind::PermissionDenied => {
@@ -186,6 +209,23 @@ mod tests {
 
     use super::*;
     use crate::bridge::HostServiceEndpoint;
+
+    #[test]
+    fn nft_spawn_failures_keep_their_hint_under_context() {
+        let wrapped = |kind| {
+            anyhow::Error::from(std::io::Error::from(kind))
+                .context("failed to inspect Outcall nftables table")
+        };
+        assert!(command_error(&wrapped(std::io::ErrorKind::NotFound)).contains("install nftables"));
+        assert!(
+            command_error(&wrapped(std::io::ErrorKind::PermissionDenied)).contains("CAP_NET_ADMIN")
+        );
+        let other = command_error(&anyhow::anyhow!("inner cause").context("outer step"));
+        assert!(
+            other.contains("outer step") && other.contains("inner cause"),
+            "{other}"
+        );
+    }
 
     #[test]
     fn base_policy_allows_only_declared_host_services() {
