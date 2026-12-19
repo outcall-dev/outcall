@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -23,13 +23,6 @@ pub(super) async fn run(args: Args) -> Result<()> {
         );
     }
 
-    let dns_listen: SocketAddr = format!("{}:{}", args.dns_listen, args.dns_port)
-        .parse()
-        .map_err(|error| anyhow::anyhow!("invalid DNS listen address: {error}"))?;
-    let proxy_addr: SocketAddr = args
-        .proxy_addr
-        .parse()
-        .map_err(|error| anyhow::anyhow!("invalid --proxy-addr: {error}"))?;
     let mut api_sockets = sockets::ApiSockets::bind(
         Path::new(&args.socket),
         Path::new(&args.agent_socket_host_path),
@@ -40,6 +33,7 @@ pub(super) async fn run(args: Args) -> Result<()> {
 
     let (bridge_gateway_ip, bridge_gateway_prefix_len) =
         bridge::first_gateway_from_subnet_block(&args.subnet_block)?;
+    let (dns_listen, proxy_addr) = listen_addresses(&args, bridge_gateway_ip)?;
     let host_services = bridge::HostServiceAccess::from_listeners(
         bridge_gateway_ip,
         dns_listen,
@@ -77,11 +71,10 @@ pub(super) async fn run(args: Args) -> Result<()> {
     info!("Dynamic Rule Manager initialized");
 
     info!(
-        dns_listen = %args.dns_listen,
-        dns_port = args.dns_port,
+        %dns_listen,
         "DNS filter bind configured"
     );
-    info!(proxy_addr = %args.proxy_addr, "HTTP proxy bind configured");
+    info!(%proxy_addr, "HTTP proxy bind configured");
 
     let upstreams = dns::parse_upstream_arg(&args.dns_upstream);
     let dns_server = dns::DnsServer::new(dns_listen, upstreams);
@@ -101,10 +94,10 @@ pub(super) async fn run(args: Args) -> Result<()> {
             .map_err(|error| {
                 anyhow::anyhow!(
                     "HTTP proxy failed to bind {}: {error}. Set --no-proxy to run without the proxy.",
-                    args.proxy_addr
+                    proxy_addr
                 )
             })?;
-        info!(addr = %args.proxy_addr, "HTTP proxy started");
+        info!(addr = %proxy_addr, "HTTP proxy started");
     }
 
     let network_manager = network::NetworkManager::new(
@@ -224,5 +217,81 @@ pub(super) async fn run(args: Args) -> Result<()> {
     match server_error {
         Some(error) => Err(error),
         None => Ok(()),
+    }
+}
+
+/// The DNS and proxy listen addresses. Unless overridden, both bind the
+/// bridge gateway derived from `--subnet-block` (S007-FR-001), so moving the
+/// subnet block moves the listeners with it.
+fn listen_addresses(args: &Args, gateway: Ipv4Addr) -> Result<(SocketAddr, SocketAddr)> {
+    let dns_ip = match args.dns_listen.as_deref() {
+        Some(address) => address
+            .parse()
+            .map_err(|error| anyhow::anyhow!("invalid --dns-listen: {error}"))?,
+        None => gateway.into(),
+    };
+    let proxy_addr = match args.proxy_addr.as_deref() {
+        Some(address) => address
+            .parse()
+            .map_err(|error| anyhow::anyhow!("invalid --proxy-addr: {error}"))?,
+        None => SocketAddr::new(gateway.into(), DEFAULT_PROXY_PORT),
+    };
+    Ok((SocketAddr::new(dns_ip, args.dns_port), proxy_addr))
+}
+
+const DEFAULT_PROXY_PORT: u16 = 8080;
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    fn addresses(argv: &[&str]) -> Result<(SocketAddr, SocketAddr)> {
+        let args = Args::try_parse_from(argv)?;
+        let (gateway, _) = bridge::first_gateway_from_subnet_block(&args.subnet_block)?;
+        listen_addresses(&args, gateway)
+    }
+
+    #[test]
+    fn listeners_follow_the_subnet_block_gateway() {
+        assert_eq!(
+            addresses(&["outcalld"]).unwrap(),
+            (
+                "10.200.0.1:53".parse().unwrap(),
+                "10.200.0.1:8080".parse().unwrap()
+            )
+        );
+        assert_eq!(
+            addresses(&["outcalld", "--subnet-block", "10.50.0.0/16"]).unwrap(),
+            (
+                "10.50.0.1:53".parse().unwrap(),
+                "10.50.0.1:8080".parse().unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn explicit_listeners_override_the_gateway() {
+        assert_eq!(
+            addresses(&[
+                "outcalld",
+                "--subnet-block",
+                "10.50.0.0/16",
+                "--dns-listen",
+                "10.50.0.1",
+                "--dns-port",
+                "5353",
+                "--proxy-addr",
+                "10.50.0.1:18080",
+            ])
+            .unwrap(),
+            (
+                "10.50.0.1:5353".parse().unwrap(),
+                "10.50.0.1:18080".parse().unwrap()
+            )
+        );
+        assert!(addresses(&["outcalld", "--dns-listen", "not-an-ip"]).is_err());
+        assert!(addresses(&["outcalld", "--proxy-addr", "10.200.0.1"]).is_err());
     }
 }

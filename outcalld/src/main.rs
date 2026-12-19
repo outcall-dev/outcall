@@ -31,8 +31,9 @@ struct Args {
     rules_dir: String,
 
     /// DNS filter listen address (IP only; port set by --dns-port).
-    #[arg(long, default_value = "10.200.0.1")]
-    dns_listen: String,
+    /// Default: the bridge gateway derived from --subnet-block.
+    #[arg(long)]
+    dns_listen: Option<String>,
 
     /// DNS filter listen port.
     #[arg(long, default_value_t = 53)]
@@ -43,8 +44,9 @@ struct Args {
     dns_upstream: String,
 
     /// HTTP proxy listen address (host:port).
-    #[arg(long, default_value = "10.200.0.1:8080")]
-    proxy_addr: String,
+    /// Default: the bridge gateway derived from --subnet-block, port 8080.
+    #[arg(long)]
+    proxy_addr: Option<String>,
 
     /// Disable the HTTP proxy entirely.
     #[arg(long)]
