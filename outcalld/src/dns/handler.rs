@@ -405,19 +405,42 @@ impl RequestHandler for DnsHandler {
                 )
                 .await
             }
-            Err(error) => match upstream_negative_code(&error) {
-                // The upstream answered: the name does not exist, or has no
-                // records of this type. Relay that instead of SERVFAIL so
-                // IPv4-only names still resolve for musl clients (S007-FR-015).
-                Some(response_code) => {
-                    debug!(%hostname, %response_code, "upstream returned no records");
-                    response::send_upstream_negative(request, response_code, response_handle).await
+            Err(error) => {
+                let upstream_ms = upstream_started.elapsed().as_millis();
+                match upstream_negative_code(&error) {
+                    // The upstream answered: the name does not exist, or has no
+                    // records of this type. Relay that instead of SERVFAIL so
+                    // IPv4-only names still resolve for musl clients (S007-FR-015).
+                    Some(response_code) => {
+                        // Every query decision carries its fields (S007-FR-022).
+                        info!(
+                            src = %source,
+                            %hostname,
+                            record_type = %record_type_name,
+                            decision = "allow",
+                            rule = rule_id,
+                            upstream_ms,
+                            %response_code,
+                            "DNS query allowed; upstream returned no records"
+                        );
+                        response::send_upstream_negative(request, response_code, response_handle)
+                            .await
+                    }
+                    None => {
+                        warn!(
+                            src = %source,
+                            %hostname,
+                            record_type = %record_type_name,
+                            decision = "allow",
+                            rule = rule_id,
+                            upstream_ms,
+                            %error,
+                            "upstream DNS resolution failed; returning SERVFAIL"
+                        );
+                        response::send_servfail(request, response_handle).await
+                    }
                 }
-                None => {
-                    warn!(%hostname, %error, "upstream DNS resolution failed; returning SERVFAIL");
-                    response::send_servfail(request, response_handle).await
-                }
-            },
+            }
         }
     }
 }

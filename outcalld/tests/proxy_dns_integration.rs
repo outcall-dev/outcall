@@ -566,3 +566,63 @@ async fn dns_truncated_upstream_answer_is_retried_over_tcp() {
     server.shutdown().await;
     assert_eq!(tcp_task.await.expect("TCP upstream task"), 1);
 }
+
+// ─── Every query decision is logged with its fields (S007-FR-022) ───────
+
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+    type Writer = CapturedLog;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+// Current-thread runtime: the server's tasks run on this thread, so the
+// thread-local subscriber sees their events.
+#[tokio::test(flavor = "current_thread")]
+async fn dns_upstream_negative_answers_are_logged_with_query_fields() {
+    let log = CapturedLog::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (_keep_dir, rules) = rule_engine_from_yaml(ALLOW_ALL_DNS);
+    let (upstream, _task) = spawn_scripted_dns_upstream(MockAnswer::Empty(RCODE_NXDOMAIN)).await;
+    let (server, addr) = spawn_dns_server_with_upstreams(rules, vec![upstream]).await;
+    let resp = dns_query(addr, "missing.example", QTYPE_A).await;
+    assert_eq!(
+        parse_dns_header(&resp).expect("DNS header").2,
+        RCODE_NXDOMAIN
+    );
+    server.shutdown().await;
+
+    let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let line = output
+        .lines()
+        .find(|line| line.contains("missing.example") && line.contains("no records"))
+        .unwrap_or_else(|| panic!("no log line for the upstream NXDOMAIN:\n{output}"));
+    for field in [
+        "src=127.0.0.1:",
+        "record_type=A",
+        "decision=\"allow\"",
+        "rule=\"allow-all\"",
+        "upstream_ms=",
+    ] {
+        assert!(line.contains(field), "missing {field} in: {line}");
+    }
+}
