@@ -61,7 +61,7 @@ jobs:
           cargo update --workspace
           sh -n scripts/install.sh
           grep -F "VERSION=\"\${OUTCALL_VERSION:-$NEW_VERSION}\"" scripts/install.sh
-          git add outcall/Cargo.toml outcall-agent/Cargo.toml outcall-api/Cargo.toml outcall-ui/Cargo.toml outcalld/Cargo.toml Cargo.lock scripts/install.sh README.md
+          git add outcall/Cargo.toml outcall-agent/Cargo.toml outcall-api/Cargo.toml outcall-ui/Cargo.toml outcalld/Cargo.toml Cargo.lock scripts/install.sh README.md scripts/install.sh README.md
           git commit -m "chore: bump version to ${{ steps.bump.outputs.new_version }}"
 
       - name: Push branch
