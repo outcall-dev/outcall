@@ -241,8 +241,16 @@ fn validate_regular_file(path: &Path, metadata: &std::fs::Metadata) -> Result<()
     Ok(())
 }
 
+/// Check, without changing anything, that `path` is a directory Outcall may
+/// keep runtime sockets in: a real directory, not shared with other users and
+/// owned by the current user.
 #[cfg(unix)]
-pub fn secure_runtime_dir(path: &Path) -> Result<()> {
+pub fn check_runtime_dir(path: &Path) -> Result<()> {
+    runtime_dir_metadata(path).map(drop)
+}
+
+#[cfg(unix)]
+fn runtime_dir_metadata(path: &Path) -> Result<std::fs::Metadata> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let metadata = std::fs::symlink_metadata(path)
@@ -271,7 +279,19 @@ pub fn secure_runtime_dir(path: &Path) -> Result<()> {
             path.display()
         );
     }
-    let mut permissions = metadata.permissions();
+    Ok(metadata)
+}
+
+#[cfg(not(unix))]
+pub fn check_runtime_dir(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn secure_runtime_dir(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut permissions = runtime_dir_metadata(path)?.permissions();
     permissions.set_mode(0o700);
     std::fs::set_permissions(path, permissions)
         .with_context(|| format!("failed to chmod {}", path.display()))?;

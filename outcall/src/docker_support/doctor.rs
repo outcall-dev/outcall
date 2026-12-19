@@ -70,21 +70,28 @@ pub(crate) fn doctor_platform_line_for(os: &str) -> String {
 }
 
 pub(crate) fn doctor_socket_dir(path: &Path) {
+    println!("{}", doctor_socket_dir_line(path));
+}
+
+fn doctor_socket_dir_line(path: &Path) -> String {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-            println!("  PASS socket dir: {}", path.display());
+            match outcall::secure_fs::check_runtime_dir(path) {
+                Ok(()) => format!("  PASS socket dir: {}", path.display()),
+                Err(error) => format!("  WARN socket dir: {error:#}"),
+            }
         }
-        Ok(_) => println!(
+        Ok(_) => format!(
             "  WARN socket dir: {} must be a real directory, not a file or symlink",
             path.display()
         ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             match std::fs::create_dir_all(path) {
-                Ok(()) => println!("  PASS socket dir: {} (created)", path.display()),
-                Err(error) => println!("  WARN socket dir: {} ({error})", path.display()),
+                Ok(()) => format!("  PASS socket dir: {} (created)", path.display()),
+                Err(error) => format!("  WARN socket dir: {} ({error})", path.display()),
             }
         }
-        Err(error) => println!("  WARN socket dir: {} ({error})", path.display()),
+        Err(error) => format!("  WARN socket dir: {} ({error})", path.display()),
     }
 }
 
@@ -189,5 +196,28 @@ mod tests {
         assert!(doctor_platform_line_for("windows").contains("WARN"));
         assert!(runtime_bridge_netfilter_line("1", "1").contains("PASS"));
         assert!(runtime_bridge_netfilter_line("0", "1").contains("WARN"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_dir_check_refuses_what_daemon_start_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let shared = temp.path().join("outcall");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let line = doctor_socket_dir_line(&shared);
+        assert!(line.contains("WARN"), "{line}");
+        assert!(
+            outcall::secure_fs::secure_runtime_dir(&shared).is_err(),
+            "daemon start must refuse the same directory"
+        );
+
+        let private = temp.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(doctor_socket_dir_line(&private).contains("PASS"));
     }
 }
