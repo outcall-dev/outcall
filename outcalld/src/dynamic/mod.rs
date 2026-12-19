@@ -202,9 +202,15 @@ impl DynamicRuleManager {
         // clock error cannot leave an untracked allow rule behind.
         let inserted_at = crate::timestamp::now_iso8601()?;
         let handle = self
-            .nft
-            .insert(src_ip, &dst_ip, req.protocol.as_deref(), req.port)
+            .insert_or_fail_closed(
+                &mut state,
+                src_ip,
+                &dst_ip,
+                req.protocol.as_deref(),
+                req.port,
+            )
             .await?;
+        let container_rules = state.rules.entry(req.container.clone()).or_default();
         let record = DynamicRuleRecord {
             container: req.container.clone(),
             src_ip: req.src_ip.clone(),
@@ -254,6 +260,41 @@ impl DynamicRuleManager {
         }
 
         Ok(AllowRuleResult { nft_handle: handle })
+    }
+
+    /// nft applies a command atomically, so a refused insert changed nothing.
+    /// Any other failure (a timeout, an unreadable handle) may have committed
+    /// an accept rule that cannot be tracked or expired, so restore the base
+    /// policy, which removes every dynamic grant, and forget them all.
+    async fn insert_or_fail_closed(
+        &self,
+        state: &mut DynState,
+        src_ip: IpAddr,
+        dst_ip: &str,
+        protocol: Option<&str>,
+        port: Option<u16>,
+    ) -> Result<u64> {
+        let error = match self.nft.insert(src_ip, dst_ip, protocol, port).await {
+            Ok(handle) => return Ok(handle),
+            Err(error) if error.downcast_ref::<nft::InsertRejected>().is_some() => {
+                return Err(error)
+            }
+            Err(error) => error,
+        };
+        warn!(
+            %error,
+            "dynamic rule insert outcome unknown; restoring fail-closed base policy"
+        );
+        self.nft.reset_to_base_policy().await.with_context(|| {
+            format!("dynamic rule insert outcome unknown ({error}) and base-policy reset failed")
+        })?;
+        let removed: usize = state.rules.values().map(Vec::len).sum();
+        state.rules.clear();
+        info!(
+            removed,
+            "base policy restored after uncertain dynamic rule insert"
+        );
+        Err(error.context("dynamic rule insert outcome unknown; base policy restored"))
     }
 
     async fn rollback_inserted_rule(
@@ -584,6 +625,78 @@ mod tests {
             self.reset_count.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    struct FailingInsertNft {
+        rejected: bool,
+        reset_count: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl NftController for FailingInsertNft {
+        async fn insert(
+            &self,
+            _src_ip: IpAddr,
+            _dst_ip: &str,
+            _protocol: Option<&str>,
+            _port: Option<u16>,
+        ) -> Result<u64> {
+            if self.rejected {
+                return Err(nft::InsertRejected("nft insert failed: syntax".into()).into());
+            }
+            anyhow::bail!("insert dynamic nftables rule timed out after 10s")
+        }
+
+        async fn delete(&self, _handle: u64) -> Result<()> {
+            Ok(())
+        }
+
+        async fn reset_to_base_policy(&self) -> Result<()> {
+            self.reset_count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    async fn insert_with(nft: Arc<FailingInsertNft>) -> (anyhow::Error, Arc<DynamicRuleManager>) {
+        let manager = manager_with_mock(nft);
+        seed_rule(&manager, "agent-other", 20).await;
+        let mut state = manager.state.lock().await;
+        let error = manager
+            .insert_or_fail_closed(
+                &mut state,
+                "10.200.0.2".parse().unwrap(),
+                "1.1.1.1",
+                Some("tcp"),
+                Some(443),
+            )
+            .await
+            .unwrap_err();
+        drop(state);
+        (error, manager)
+    }
+
+    #[tokio::test]
+    async fn uncertain_insert_failure_restores_base_policy() {
+        let nft = Arc::new(FailingInsertNft {
+            rejected: false,
+            reset_count: AtomicUsize::new(0),
+        });
+        let (error, manager) = insert_with(nft.clone()).await;
+        assert!(format!("{error:#}").contains("timed out"));
+        assert_eq!(nft.reset_count.load(Ordering::SeqCst), 1);
+        assert!(manager.list_rules().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn refused_insert_leaves_existing_grants_alone() {
+        let nft = Arc::new(FailingInsertNft {
+            rejected: true,
+            reset_count: AtomicUsize::new(0),
+        });
+        let (error, manager) = insert_with(nft.clone()).await;
+        assert!(error.to_string().contains("nft insert failed"));
+        assert_eq!(nft.reset_count.load(Ordering::SeqCst), 0);
+        assert_eq!(manager.list_rules().await.len(), 1);
     }
 
     fn manager_with_mock(nft: Arc<dyn NftController>) -> Arc<DynamicRuleManager> {
