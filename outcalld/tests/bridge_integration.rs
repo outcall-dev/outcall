@@ -46,11 +46,14 @@ fn require_privileged_tests() -> bool {
 }
 
 fn ip_link_exists(name: &str) -> bool {
+    // A missing `ip` binary must not read as "link absent": that turns an
+    // environment problem into a misleading bridge assertion failure.
     Command::new("ip")
         .args(["link", "show", name])
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        .expect("failed to run `ip link show`; is iproute2 installed?")
+        .status
+        .success()
 }
 
 fn nft_table_exists(family: &str, table: &str) -> bool {
