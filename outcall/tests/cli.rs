@@ -109,10 +109,25 @@ fn cli_without_subcommand_with_ambiguous_auth_prints_explicit_choices() {
     );
 }
 
+/// Assert clap rejected the command line with a usage error naming `missing`,
+/// rather than the command failing later for some unrelated reason.
+fn assert_usage_error(out: &std::process::Output, missing: &str) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected a usage error: {stderr}"
+    );
+    assert!(
+        stderr.contains(missing),
+        "expected {missing:?} in: {stderr}"
+    );
+}
+
 #[test]
 fn cli_unknown_subcommand_exits_nonzero() {
     let out = outcall(&["--socket", "/tmp/nonexistent.sock", "foobar"]);
-    assert!(!out.status.success(), "should fail with unknown subcommand");
+    assert_usage_error(&out, "unrecognized subcommand 'foobar'");
 }
 
 #[test]
@@ -151,10 +166,7 @@ fn cli_dns_subcommand_parses() {
 #[test]
 fn cli_dns_test_requires_hostname() {
     let out = outcall(&["--socket", "/tmp/nonexistent.sock", "dns", "test"]);
-    assert!(
-        !out.status.success(),
-        "dns test with no hostname should fail"
-    );
+    assert_usage_error(&out, "<HOSTNAME>");
 }
 
 #[test]
@@ -232,10 +244,7 @@ fn cli_container_subcommands_parse() {
 #[test]
 fn cli_container_create_requires_image() {
     let out = outcall(&["--socket", "/tmp/nonexistent.sock", "container", "create"]);
-    assert!(
-        !out.status.success(),
-        "container create with no image should fail"
-    );
+    assert_usage_error(&out, "--image <IMAGE>");
 }
 
 #[test]
@@ -260,34 +269,25 @@ fn cli_default_socket_flag_is_optional() {
 #[test]
 fn cli_container_inspect_requires_name() {
     let out = outcall(&["--socket", "/tmp/nonexistent.sock", "container", "inspect"]);
-    assert!(
-        !out.status.success(),
-        "container inspect with no name should fail"
-    );
+    assert_usage_error(&out, "--name <NAME>");
 }
 
 #[test]
 fn cli_attach_requires_name() {
     let out = outcall(&["attach"]);
-    assert!(!out.status.success(), "attach with no name should fail");
+    assert_usage_error(&out, "<NAME>");
 }
 
 #[test]
 fn cli_container_stop_requires_name() {
     let out = outcall(&["--socket", "/tmp/nonexistent.sock", "container", "stop"]);
-    assert!(
-        !out.status.success(),
-        "container stop with no name should fail"
-    );
+    assert_usage_error(&out, "--name <NAME>");
 }
 
 #[test]
 fn cli_container_remove_requires_name() {
     let out = outcall(&["--socket", "/tmp/nonexistent.sock", "container", "remove"]);
-    assert!(
-        !out.status.success(),
-        "container remove with no name should fail"
-    );
+    assert_usage_error(&out, "--name <NAME>");
 }
 
 #[test]
@@ -360,9 +360,11 @@ fn cli_recipe_subcommands_parse_without_daemon() {
 #[test]
 fn cli_recipe_unknown_recipe_exits_nonzero() {
     let out = outcall(&["recipe", "show", "missing"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "unknown recipe should fail");
     assert!(
-        !out.status.success(),
-        "unknown recipe should fail with a useful error"
+        stderr.contains("unknown recipe \"missing\"") && stderr.contains("available recipes"),
+        "expected a useful error, got: {stderr}"
     );
 }
 
