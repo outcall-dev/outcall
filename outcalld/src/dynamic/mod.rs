@@ -513,9 +513,12 @@ fn renew_expiration(
 ) {
     match source_policy {
         SourcePolicy::OperatorMayPrestage => *current = requested,
+        // A managed (DNS-derived) renewal only ever extends a temporary rule:
+        // a shorter answer TTL must not cut short a grant the operator, or an
+        // earlier answer, already made.
         SourcePolicy::RequireManaged => {
-            if let (Some(_), Some(deadline)) = (*current, requested) {
-                *current = Some(deadline);
+            if let (Some(existing), Some(deadline)) = (*current, requested) {
+                *current = Some(existing.max(deadline));
             }
         }
     }
@@ -754,6 +757,13 @@ mod tests {
 
         renew_expiration(&mut expiration, None, SourcePolicy::RequireManaged);
         assert_eq!(expiration, Some(renewed));
+
+        renew_expiration(&mut expiration, Some(first), SourcePolicy::RequireManaged);
+        assert_eq!(
+            expiration,
+            Some(renewed),
+            "a shorter TTL must not shorten a grant"
+        );
 
         expiration = None;
         renew_expiration(&mut expiration, Some(first), SourcePolicy::RequireManaged);
