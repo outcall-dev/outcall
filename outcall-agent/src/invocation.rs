@@ -19,7 +19,7 @@ pub(crate) fn parse_invocation(args: &[String]) -> Result<Invocation> {
     match verb.as_str() {
         "bash" | "sh" | "shell" => command_invocation(ActionType::ShellExec, rest),
         "exec" => command_invocation(ActionType::ToolExec, rest),
-        "fetch" | "http" | "https" | "curl" | "wget" => {
+        "fetch" | "http" | "https" => {
             let target = rest.first().cloned().unwrap_or_default();
             let method = rest.get(1).cloned().unwrap_or_else(|| "GET".to_string());
             Ok(Invocation {
@@ -129,6 +129,20 @@ mod tests {
             Some("read")
         );
         assert!(invocation.command.is_none());
+    }
+
+    #[test]
+    fn curl_and_wget_run_as_programs() {
+        for tool in ["curl", "wget"] {
+            let invocation =
+                parse_invocation(&args(&[tool, "-fsSL", "https://api.example.com"])).unwrap();
+            assert_eq!(invocation.action_type, ActionType::ToolExec, "{tool}");
+            assert_eq!(invocation.target, tool);
+            assert_eq!(
+                invocation.command,
+                Some(args(&[tool, "-fsSL", "https://api.example.com"]))
+            );
+        }
     }
 
     #[test]
