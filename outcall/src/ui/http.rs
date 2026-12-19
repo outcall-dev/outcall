@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
@@ -29,8 +30,9 @@ pub(super) fn read_and_validate(
     stream: &mut TcpStream,
     port: u16,
     token: &str,
+    deadline: Instant,
 ) -> Result<RequestDecision> {
-    let bytes = match read_headers(stream)? {
+    let bytes = match read_headers(stream, deadline)? {
         Some(bytes) => bytes,
         None => {
             return Ok(reject(
@@ -228,13 +230,32 @@ pub(super) fn write_plain_response(
     Ok(())
 }
 
-fn read_headers(stream: &mut TcpStream) -> Result<Option<Vec<u8>>> {
+/// Read from the client, failing once the request deadline has passed. Each
+/// read may block only for the time left, so a client that trickles bytes
+/// cannot hold the connection past the deadline.
+pub(super) fn read_before(
+    stream: &mut TcpStream,
+    buffer: &mut [u8],
+    deadline: Instant,
+) -> std::io::Result<usize> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "client did not send its request before the deadline",
+        ));
+    }
+    stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
+    stream.read(buffer)
+}
+
+fn read_headers(stream: &mut TcpStream, deadline: Instant) -> Result<Option<Vec<u8>>> {
     let mut bytes = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     while bytes.len() < MAX_HEADER_BYTES {
         let remaining = MAX_HEADER_BYTES - bytes.len();
         let read_length = remaining.min(chunk.len());
-        let count = stream.read(&mut chunk[..read_length])?;
+        let count = read_before(stream, &mut chunk[..read_length], deadline)?;
         if count == 0 {
             return Ok(Some(bytes));
         }
