@@ -93,17 +93,9 @@ async fn run() -> Result<ExitCode> {
             Some(&checkin.session_token),
         ),
     );
-    tokio::pin!(verdict_future);
-    let verdict_result = tokio::select! {
-        result = &mut verdict_future => result,
-        completion = heartbeat.completion() => {
-            match receive_exit(completion)? {
-                HeartbeatExit::Stopped => {
-                    return Ok(ExitCode::SUCCESS);
-                }
-                HeartbeatExit::Unreachable(error) => return Err(error),
-            }
-        }
+    let verdict_result = match wait_for_verdict(verdict_future, heartbeat.completion()).await? {
+        VerdictWait::Verdict(result) => result,
+        VerdictWait::Stopped => return Ok(ExitCode::SUCCESS),
     };
     let verdict = parse_verdict_result(verdict_result)?;
 
@@ -182,6 +174,32 @@ fn static_output(args: &[String]) -> Option<String> {
     }
 }
 
+enum VerdictWait<T> {
+    Verdict(T),
+    /// SIGTERM arrived while the verdict was pending. No child may start.
+    Stopped,
+}
+
+/// Wait for the verdict request. If SIGTERM arrives first, the request still
+/// runs to completion (S005-EC-012); the caller then exits 0 without starting
+/// the child.
+async fn wait_for_verdict<T>(
+    verdict: impl std::future::Future<Output = T>,
+    completion: &mut tokio::sync::oneshot::Receiver<HeartbeatExit>,
+) -> Result<VerdictWait<T>> {
+    tokio::pin!(verdict);
+    tokio::select! {
+        result = &mut verdict => Ok(VerdictWait::Verdict(result)),
+        completion = completion => match receive_exit(completion)? {
+            HeartbeatExit::Stopped => {
+                let _finished = verdict.await;
+                Ok(VerdictWait::Stopped)
+            }
+            HeartbeatExit::Unreachable(error) => Err(error),
+        },
+    }
+}
+
 #[derive(Serialize)]
 struct Empty {}
 
@@ -222,5 +240,36 @@ mod static_output_tests {
         ] {
             assert_eq!(static_output(&argv(call)), None, "{call:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod sigterm_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::{HeartbeatExit, VerdictWait, wait_for_verdict};
+
+    #[tokio::test]
+    async fn sigterm_lets_the_pending_verdict_request_finish() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let request = {
+            let finished = Arc::clone(&finished);
+            async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                finished.store(true, Ordering::SeqCst);
+            }
+        };
+        let (stop_tx, mut completion) = tokio::sync::oneshot::channel();
+        assert!(stop_tx.send(HeartbeatExit::Stopped).is_ok());
+
+        let outcome = wait_for_verdict(request, &mut completion).await.unwrap();
+
+        assert!(matches!(outcome, VerdictWait::Stopped));
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "verdict request was dropped"
+        );
     }
 }
