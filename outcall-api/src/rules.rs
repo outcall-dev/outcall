@@ -114,6 +114,9 @@ pub struct EvalContext {
     pub dns: Option<DnsContext>,
     pub docker: Option<DockerContext>,
     pub run: Option<RunContext>,
+    /// Omitted when absent so the serialized context matches what peers that
+    /// predate this field accept (S013-SC-003).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentContext>,
 }
 

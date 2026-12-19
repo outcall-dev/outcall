@@ -621,6 +621,25 @@ mod default_construction {
         assert!(ctx.dns.is_none());
         assert!(ctx.docker.is_none());
         assert!(ctx.run.is_none());
+        assert!(ctx.agent.is_none());
+    }
+
+    /// S013-SC-003: a context without an agent serializes exactly as it did
+    /// before the field existed, so daemons that deny unknown fields accept it.
+    #[test]
+    fn eval_context_omits_an_absent_agent_and_round_trips_one() {
+        let json = serde_json::to_value(EvalContext::default()).unwrap();
+        assert!(json.get("agent").is_none(), "{json}");
+
+        let with_agent = EvalContext {
+            agent: Some(AgentContext {
+                name: "project-1".to_string(),
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&with_agent).unwrap();
+        let parsed: EvalContext = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.agent.unwrap().name, "project-1");
     }
 
     #[test]
