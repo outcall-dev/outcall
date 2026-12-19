@@ -7,31 +7,58 @@ pub fn ensure_parent(path: &Path) -> Result<()> {
     let parent = path
         .parent()
         .with_context(|| format!("socket path {} must have a parent", path.display()))?;
-    match std::fs::symlink_metadata(parent) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            anyhow::bail!(
-                "socket parent {} must be a real directory",
-                parent.display()
-            );
-        }
-        Ok(_) => Ok(()),
+    let metadata = match std::fs::symlink_metadata(parent) {
+        Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create socket parent {}", parent.display()))?;
-            let metadata = std::fs::symlink_metadata(parent)
-                .with_context(|| format!("failed to stat socket parent {}", parent.display()))?;
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                anyhow::bail!(
-                    "socket parent {} must be a real directory",
-                    parent.display()
-                );
-            }
-            Ok(())
+            create_private_dir(parent)?;
+            std::fs::symlink_metadata(parent)
+                .with_context(|| format!("failed to stat socket parent {}", parent.display()))?
         }
         Err(error) => {
-            Err(error).with_context(|| format!("failed to stat socket parent {}", parent.display()))
+            return Err(error)
+                .with_context(|| format!("failed to stat socket parent {}", parent.display()));
         }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        anyhow::bail!(
+            "socket parent {} must be a real directory",
+            parent.display()
+        );
     }
+    reject_shared_parent(parent, &metadata)
+}
+
+/// Another user who can write the socket directory can unlink the socket
+/// and bind their own in its place, so refuse group- or world-writable
+/// parents such as /tmp itself.
+#[cfg(unix)]
+fn reject_shared_parent(parent: &Path, metadata: &std::fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = metadata.permissions().mode();
+    if mode & 0o022 != 0 {
+        anyhow::bail!(
+            "socket parent {} (mode {:o}) is writable by other users; use a dedicated directory such as /tmp/outcall",
+            parent.display(),
+            mode & 0o7777
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn reject_shared_parent(_parent: &Path, _metadata: &std::fs::Metadata) -> Result<()> {
+    Ok(())
+}
+
+fn create_private_dir(path: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(path)
+        .with_context(|| format!("failed to create socket parent {}", path.display()))
 }
 
 pub fn remove_stale(path: &Path) -> Result<bool> {
@@ -113,5 +140,41 @@ mod tests {
             .to_string();
 
         assert!(error.contains("real directory"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_parent_rejects_directories_other_users_can_write() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for mode in [0o1777, 0o777, 0o775] {
+            let root = tempfile::tempdir().unwrap();
+            let parent = root.path().join("run");
+            std::fs::create_dir(&parent).unwrap();
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
+
+            let error = ensure_parent(&parent.join("host.sock"))
+                .unwrap_err()
+                .to_string();
+
+            assert!(
+                error.contains("writable by other users"),
+                "{mode:o}: {error}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_parent_is_created_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("outcall");
+
+        ensure_parent(&parent.join("host.sock")).unwrap();
+
+        let mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{mode:o}");
     }
 }

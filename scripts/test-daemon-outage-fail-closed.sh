@@ -7,6 +7,7 @@ source "$root_dir/scripts/lib/recipe-image.sh"
 network=${OUTCALL_NETWORK:-outcall-default}
 bridge=${OUTCALL_BRIDGE:-outcall0}
 daemon=${OUTCALL_DAEMON_CONTAINER:-outcall-daemon}
+host_socket=${OUTCALL_HOST_SOCKET:-/tmp/outcall/host.sock}
 probe_image=${OUTCALL_ISOLATION_IMAGE:-$(outcall_recipe_image "$root_dir" codex)}
 suffix="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-$$"
 source_container="outcall-outage-source-$suffix"
@@ -132,9 +133,14 @@ case "$blocked_status" in
 esac
 
 docker start "$daemon" >/dev/null || fail "could not restart daemon $daemon"
+# The nftables table deliberately outlives the daemon, so its presence says
+# nothing about the restart. Require the restarted daemon's host API to answer
+# and report the bridge up.
 daemon_ready=false
 for _attempt in {1..40}; do
-  if docker exec "$daemon" nft list table inet outcall >/dev/null 2>&1; then
+  bridge_status=$(docker exec "$daemon" curl --silent --fail --globoff \
+    --unix-socket "$host_socket" http://localhost/api/v1/bridge 2>/dev/null) || bridge_status=""
+  if [[ "$bridge_status" == *'"success":true'* && "$bridge_status" == *'"up":true'* ]]; then
     daemon_ready=true
     break
   fi
@@ -142,7 +148,7 @@ for _attempt in {1..40}; do
 done
 [[ "$daemon_ready" == "true" ]] || {
   docker logs "$daemon" >&2 || true
-  fail "daemon did not restore its nftables policy after restart"
+  fail "daemon did not report its bridge up after restart"
 }
 daemon_needs_restart=false
 

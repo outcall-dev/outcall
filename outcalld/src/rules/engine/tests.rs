@@ -23,18 +23,35 @@ fn network_ctx(ip: &str, port: u16, protocol: &str) -> EvalContext {
     }
 }
 
-#[test]
-fn load_empty_dir_gives_empty_rule_set() {
+#[tokio::test]
+async fn load_empty_dir_gives_empty_rule_set() {
     let dir = tempfile::tempdir().unwrap();
     let engine = RuleEngine::load(dir.path().to_str().unwrap()).unwrap();
-    // Can't easily inspect rules_dir length via public API but reload should work.
-    assert!(!engine.rules_dir.is_empty());
+    assert!(engine.list_rules().await.is_empty());
+    assert_default_block(&engine).await;
 }
 
-#[test]
-fn load_missing_dir_is_not_error() {
-    let engine = RuleEngine::load("/tmp/nonexistent-outcall-rules-9999999");
-    assert!(engine.is_ok());
+#[tokio::test]
+async fn load_missing_dir_is_not_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let engine = RuleEngine::load(missing.to_str().unwrap()).unwrap();
+    assert!(engine.list_rules().await.is_empty());
+    assert_default_block(&engine).await;
+}
+
+/// S003-FR-038 / S003-EC-013: with no rules, every evaluation is the default
+/// block decision.
+async fn assert_default_block(engine: &RuleEngine) {
+    for ctx in [
+        network_ctx("1.1.1.1", 443, "tcp"),
+        network_ctx("10.0.0.1", 53, "udp"),
+        EvalContext::default(),
+    ] {
+        let result = engine.evaluate(&ctx).await;
+        assert_eq!(result.decision, Decision::Block);
+        assert_eq!(result.matched_rule, None);
+    }
 }
 
 #[test]
@@ -328,6 +345,8 @@ rules:
     let ctx = network_ctx("1.1.1.1", 53, "udp");
     let result = engine.evaluate(&ctx).await;
     assert_eq!(result.decision, Decision::Block);
+    // A reload that lost the rule would also block, by default.
+    assert_eq!(result.matched_rule.as_deref(), Some("r1"));
 }
 
 #[tokio::test]

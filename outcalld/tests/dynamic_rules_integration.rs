@@ -9,10 +9,14 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+
+use common::DaemonGuard;
+
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -67,8 +71,8 @@ fn http_get<R: serde::de::DeserializeOwned>(
     parse_api_response(http_body(&response))
 }
 
-async fn spawn_daemon(socket: &Path, rules_dir: &Path) -> Result<(Child, String)> {
-    let mut cmd = Command::new("outcalld");
+async fn spawn_daemon(socket: &Path, rules_dir: &Path) -> Result<(DaemonGuard, String)> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_outcalld"));
     cmd.env("RUST_LOG", "outcalld=warn")
         .arg("--socket")
         .arg(socket.as_os_str())
@@ -114,7 +118,7 @@ async fn spawn_daemon(socket: &Path, rules_dir: &Path) -> Result<(Child, String)
         tokio::time::sleep(poll_interval).await;
     }
 
-    Ok((daemon, socket.to_string_lossy().to_string()))
+    Ok((DaemonGuard(daemon), socket.to_string_lossy().to_string()))
 }
 
 fn make_allow_all_rules(dir: &Path) -> Result<()> {

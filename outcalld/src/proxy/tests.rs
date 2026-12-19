@@ -203,3 +203,82 @@ async fn restricted_upstream_addresses_require_explicit_opt_in() {
         vec!["127.0.0.1:443".parse().unwrap()]
     );
 }
+
+#[tokio::test]
+async fn connection_nominated_content_length_is_rejected_before_upstream() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    let yaml = r#"version: "1"
+rules:
+  - id: allow-post-a-only
+    condition: 'http.host == "127.0.0.1" && http.method == "POST" && http.path == "/a"'
+    action: allow
+    egress:
+      mode: proxy
+      allow_private_ips: true
+"#;
+    let (_directory, rules) = rule_engine(Some(yaml));
+    let (proxy, address) = start_test_proxy(rules).await;
+    // Without Content-Length, an upstream would read this body as a second
+    // request that policy never evaluated.
+    let smuggled = format!("GET /admin HTTP/1.1\r\nHost: {upstream_address}\r\n\r\n");
+    let request = format!(
+        "POST http://{upstream_address}/a HTTP/1.1\r\nHost: {upstream_address}\r\nContent-Length: {}\r\nConnection: content-length\r\n\r\n{smuggled}",
+        smuggled.len()
+    );
+
+    let response = send_proxy_request(address, request.as_bytes()).await;
+
+    assert!(
+        response.starts_with(b"HTTP/1.1 400 "),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    let accepted = tokio::time::timeout(Duration::from_millis(200), upstream.accept()).await;
+    assert!(accepted.is_err(), "proxy must not contact the upstream");
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn connect_policy_sees_the_connect_request_headers() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    // S006-FR-007.d: CONNECT rules can use the CONNECT request's own headers.
+    let yaml = r#"version: "1"
+rules:
+  - id: tenant-a-only
+    condition: 'http.method == "CONNECT" && http.headers["x-tenant"] == "a"'
+    action: allow
+    egress:
+      mode: proxy
+      allow_private_ips: true
+"#;
+    let (_directory, rules) = rule_engine(Some(yaml));
+    let (proxy, address) = start_test_proxy(rules).await;
+    let request = format!(
+        "CONNECT {upstream_address} HTTP/1.1\r\nHost: {upstream_address}\r\nX-Tenant: a\r\n\r\n"
+    );
+
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut status = [0_u8; 12];
+    tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut status))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        &status,
+        b"HTTP/1.1 200",
+        "{}",
+        String::from_utf8_lossy(&status)
+    );
+    // Without the header the same request is blocked.
+    let request =
+        format!("CONNECT {upstream_address} HTTP/1.1\r\nHost: {upstream_address}\r\n\r\n");
+    let response = send_proxy_request(address, request.as_bytes()).await;
+    assert!(response.starts_with(b"HTTP/1.1 403 "));
+    drop(client);
+    drop(upstream);
+    proxy.shutdown().await;
+}

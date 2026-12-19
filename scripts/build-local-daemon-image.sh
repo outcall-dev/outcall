@@ -49,5 +49,9 @@ docker build \
   -f "$root_dir/Dockerfile.prebuilt" \
   "$context_dir"
 archive="$release_dir/outcalld-image-linux-$image_arch.tar.gz"
-docker save "$daemon_image" ghcr.io/outcall-dev/outcalld:latest | gzip > "$archive"
+# POSIX sh has no pipefail: save to a file first so a failed save stops here
+# instead of producing a checksummed, truncated archive.
+docker save -o "$archive.tar" "$daemon_image" ghcr.io/outcall-dev/outcalld:latest
+gzip -c "$archive.tar" > "$archive"
+rm -f "$archive.tar"
 sha256sum "$archive" > "$archive.sha256"

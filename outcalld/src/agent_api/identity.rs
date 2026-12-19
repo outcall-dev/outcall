@@ -94,6 +94,17 @@ pub(super) async fn resolve_session(
     let Some(token) = bearer_token(headers).filter(|token| valid_session_token(token)) else {
         return Err(AgentApiError::InvalidSession);
     };
+    // Refuse unknown tokens before the peer lookup: it queries Docker under a
+    // shared permit, and a forged token must not be able to spend that capacity.
+    if state
+        .sessions
+        .lock()
+        .await
+        .container_for_token(token)
+        .is_none()
+    {
+        return Err(AgentApiError::InvalidSession);
+    }
     let peer_container = resolve_peer_container(state, peer).await?;
     let sessions = state.sessions.lock().await;
     match sessions.container_for_token(token) {
@@ -110,6 +121,50 @@ pub(super) async fn resolve_session(
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    fn state_without_lookup_capacity(directory: &std::path::Path) -> AgentState {
+        use std::sync::Arc;
+
+        std::fs::write(directory.join("rules.yaml"), "version: \"1\"\nrules: []\n").unwrap();
+        AgentState {
+            docker: Arc::new(crate::docker::DockerManager::new_unavailable()),
+            rules: Arc::new(crate::rules::RuleEngine::load(directory.to_str().unwrap()).unwrap()),
+            sessions: Default::default(),
+            permission_rates: Default::default(),
+            rule_rates: Default::default(),
+            identity_lookups: Arc::new(tokio::sync::Semaphore::new(0)),
+            rule_requests: super::super::RuleRequestManager::new(directory.join("requests.json"))
+                .unwrap(),
+            evaluations: super::super::evaluation::EvaluationExecutor::new(Duration::from_secs(1)),
+            permission_rate: super::super::RateLimitConfig {
+                limit: 1,
+                window: Duration::from_secs(1),
+            },
+            rule_rate: super::super::RateLimitConfig {
+                limit: 1,
+                window: Duration::from_secs(1),
+            },
+            _cleanup_task: Arc::new(crate::background_task::BackgroundTask::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_tokens_are_refused_without_a_peer_lookup() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = state_without_lookup_capacity(directory.path());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer tok-0123456789abcdef0123456789abcdef"),
+        );
+        let result = resolve_session(&state, &UnixPeerCred { pid: Some(4242) }, &headers).await;
+        assert!(
+            matches!(result, Err(AgentApiError::InvalidSession)),
+            "unexpected result: {:?}",
+            result.err()
+        );
+        assert_eq!(state.identity_lookups.available_permits(), 0);
+    }
 
     #[test]
     fn bearer_scheme_is_case_insensitive_and_token_is_not_normalized() {

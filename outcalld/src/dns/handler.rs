@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use hickory_net::runtime::Time;
+use hickory_net::{DnsError, NetError};
 use hickory_proto::op::{Header, HeaderCounts, MessageType, Metadata, OpCode, ResponseCode};
 use hickory_proto::rr::Record;
 use hickory_resolver::TokioResolver;
@@ -272,11 +273,7 @@ impl RequestHandler for DnsHandler {
         };
 
         let query = request_info.query;
-        let hostname = query
-            .name()
-            .to_string()
-            .trim_end_matches('.')
-            .to_lowercase();
+        let hostname = query_hostname(query.name());
         let record_type = query.query_type();
         let record_type_name = format!("{record_type:?}").to_ascii_uppercase();
         let source = request_info.src;
@@ -409,10 +406,63 @@ impl RequestHandler for DnsHandler {
                 .await
             }
             Err(error) => {
-                warn!(%hostname, %error, "upstream DNS resolution failed; returning SERVFAIL");
-                response::send_servfail(request, response_handle).await
+                let upstream_ms = upstream_started.elapsed().as_millis();
+                match upstream_negative_code(&error) {
+                    // The upstream answered: the name does not exist, or has no
+                    // records of this type. Relay that instead of SERVFAIL so
+                    // IPv4-only names still resolve for musl clients (S007-FR-015).
+                    Some(response_code) => {
+                        // Every query decision carries its fields (S007-FR-022).
+                        info!(
+                            src = %source,
+                            %hostname,
+                            record_type = %record_type_name,
+                            decision = "allow",
+                            rule = rule_id,
+                            upstream_ms,
+                            %response_code,
+                            "DNS query allowed; upstream returned no records"
+                        );
+                        response::send_upstream_negative(request, response_code, response_handle)
+                            .await
+                    }
+                    None => {
+                        warn!(
+                            src = %source,
+                            %hostname,
+                            record_type = %record_type_name,
+                            decision = "allow",
+                            rule = rule_id,
+                            upstream_ms,
+                            %error,
+                            "upstream DNS resolution failed; returning SERVFAIL"
+                        );
+                        response::send_servfail(request, response_handle).await
+                    }
+                }
             }
         }
+    }
+}
+
+/// The name rules see as `dns.query`: lowercase, without the trailing dot.
+fn query_hostname(name: &hickory_proto::rr::Name) -> String {
+    name.to_ascii().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Returns NXDOMAIN or NOERROR when the upstream gave an authoritative
+/// "no records" answer. Every other failure stays SERVFAIL.
+fn upstream_negative_code(error: &NetError) -> Option<ResponseCode> {
+    match error {
+        NetError::Dns(DnsError::NoRecordsFound(no_records))
+            if matches!(
+                no_records.response_code,
+                ResponseCode::NXDomain | ResponseCode::NoError
+            ) =>
+        {
+            Some(no_records.response_code)
+        }
+        _ => None,
     }
 }
 
@@ -439,6 +489,16 @@ mod tests {
             ttl,
             RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
         )
+    }
+
+    #[test]
+    fn query_hostname_matches_the_proxy_host_form() {
+        // The proxy derives http.host with the url crate, which keeps IDNs in
+        // punycode, so DNS must too or one rule matches only one path.
+        let idn = Name::from_ascii("xn--bcher-kva.Example.").unwrap();
+        assert_eq!(query_hostname(&idn), "xn--bcher-kva.example");
+        let plain = Name::from_ascii("API.Anthropic.com.").unwrap();
+        assert_eq!(query_hostname(&plain), "api.anthropic.com");
     }
 
     #[test]

@@ -89,8 +89,17 @@ mod tests {
     async fn shutdown_cancels_and_joins_owned_task() {
         let task = BackgroundTask::new();
         let cancellation = task.cancellation_token();
-        task.spawn(async move { cancellation.cancelled().await });
+        let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&observed);
+        task.spawn(async move {
+            cancellation.cancelled().await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
 
-        task.shutdown(Duration::from_secs(1), "test task").await;
+        // Timing out would abort the task instead; that must not be what ends it.
+        let started = std::time::Instant::now();
+        task.shutdown(Duration::from_secs(5), "test task").await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

@@ -41,10 +41,19 @@ fn is_restricted_v6(address: Ipv6Addr) -> bool {
         || restricted_6to4_embedded_v4(segments)
 }
 
+/// Every IPv4-mapped address (`::ffff:a.b.c.d`) is restricted, including
+/// `::ffff:0.0.0.0`, which the kernel routes to loopback. The deprecated
+/// IPv4-compatible form (`::a.b.c.d`) excludes `::` and `::1`, which are
+/// classified as unspecified and loopback above.
 fn is_ipv4_mapped_or_compatible(segments: [u16; 8]) -> bool {
-    segments[..5] == [0, 0, 0, 0, 0]
-        && (segments[5] == 0 || segments[5] == 0xffff)
-        && (segments[6] != 0 || segments[7] > 1)
+    if segments[..5] != [0, 0, 0, 0, 0] {
+        return false;
+    }
+    match segments[5] {
+        0xffff => true,
+        0 => segments[6] != 0 || segments[7] > 1,
+        _ => false,
+    }
 }
 
 fn restricted_nat64_embedded_v4(segments: [u16; 8]) -> bool {
@@ -109,6 +118,9 @@ mod tests {
             "::",
             "::1",
             "::ffff:127.0.0.1",
+            "::ffff:0.0.0.0",
+            "::ffff:0.0.0.1",
+            "::0.0.0.2",
             "64:ff9b::7f00:1",
             "2002:0a00:0001::",
             "2001::1",

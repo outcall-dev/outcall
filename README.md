@@ -254,10 +254,10 @@ published from `Dockerfile`.
 | `--socket <path>` | `/tmp/outcall/host.sock` | Host API Unix socket |
 | `--bridge <name>` | `outcall0` | Bridge interface name |
 | `--rules-dir <path>` | `/etc/outcall/rules.d` | Directory of rule YAML files |
-| `--dns-listen <ip>` | `10.200.0.1` | DNS filter bind address (bridge gateway IP) |
+| `--dns-listen <ip>` | bridge gateway of `--subnet-block` (`10.200.0.1`) | DNS filter bind address (bridge gateway IP) |
 | `--dns-port <port>` | `53` | DNS filter bind port |
 | `--dns-upstream <list>` | `/etc/resolv.conf` | Comma-separated upstream DNS servers |
-| `--proxy-addr <host:port>` | `10.200.0.1:8080` | HTTP proxy bind address (bridge gateway IP:port) |
+| `--proxy-addr <host:port>` | bridge gateway of `--subnet-block`, port 8080 (`10.200.0.1:8080`) | HTTP proxy bind address (bridge gateway IP:port) |
 | `--no-proxy` | _off_ | Disable the HTTP proxy entirely |
 | `--agent-socket-host-path <path>` | `/tmp/outcall/agent.sock` | Agent API Unix socket |
 | `--shim-host-path <path>` | `/usr/local/bin/outcall-agent` | Path to the `outcall-agent` shim binary that's bind-mounted into agent containers |

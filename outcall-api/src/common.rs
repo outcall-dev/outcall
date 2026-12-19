@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 pub const UNREACHABLE_EXIT_CODE: i32 = 5;
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 10;
+/// Host-side path where outcalld binds the host control socket.
 pub const DEFAULT_HOST_SOCKET: &str = "/tmp/outcall/host.sock";
+/// Host-side path where outcalld binds the agent socket. Containers see it at
+/// `AGENT_SOCKET_CONTAINER_PATH`, which is what the shim must dial.
 pub const DEFAULT_AGENT_SOCKET: &str = "/tmp/outcall/agent.sock";
 pub const DEFAULT_BRIDGE_NAME: &str = "outcall0";
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/outcall";

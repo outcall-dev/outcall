@@ -72,9 +72,12 @@ elif [ -n "$docker_image_archive" ] && command -v docker >/dev/null 2>&1 && comm
     -t "ghcr.io/outcall-dev/outcalld:v$version" \
     -t "ghcr.io/outcall-dev/outcalld:latest" \
     "$repo_root"
-  docker save \
+  # POSIX sh has no pipefail: save to a file first so a failed save stops here.
+  docker save -o "$release_root/$docker_image_archive.tar" \
     "ghcr.io/outcall-dev/outcalld:v$version" \
-    "ghcr.io/outcall-dev/outcalld:latest" | gzip > "$release_root/$docker_image_archive"
+    "ghcr.io/outcall-dev/outcalld:latest"
+  gzip -c "$release_root/$docker_image_archive.tar" > "$release_root/$docker_image_archive"
+  rm -f "$release_root/$docker_image_archive.tar"
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$release_root/$docker_image_archive" > "$release_root/$docker_image_archive.sha256"
   else

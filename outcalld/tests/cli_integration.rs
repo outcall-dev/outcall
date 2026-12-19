@@ -75,7 +75,7 @@ impl Drop for NetworkGuard {
 /// Start `outcalld` as a background child process.
 /// The returned guard kills and reaps the daemon when it leaves scope.
 async fn spawn_daemon(socket: &Path, rules_dir: &Path) -> Result<(DaemonGuard, String)> {
-    let mut cmd = Command::new("outcalld");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_outcalld"));
     cmd.env("RUST_LOG", "outcalld=warn")
         .arg("--socket")
         .arg(socket.as_os_str())

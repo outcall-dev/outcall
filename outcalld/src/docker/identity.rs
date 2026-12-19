@@ -53,8 +53,15 @@ impl IdentityCache {
         state.healthy = false;
     }
 
-    pub(super) async fn record_container(&self, docker: &Docker, id: &str) -> Result<()> {
-        let Some((identity, addresses)) = inspect_managed_identity(docker, id).await? else {
+    /// Record a started container. Returns `false` when Docker no longer knows
+    /// the container (it was removed before its start event was handled).
+    pub(super) async fn record_container(&self, docker: &Docker, id: &str) -> Result<bool> {
+        let inspected = match inspect_managed_identity(docker, id).await {
+            Ok(inspected) => inspected,
+            Err(error) if is_not_found(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let Some((identity, addresses)) = inspected else {
             anyhow::bail!("container {id} is not managed by outcalld");
         };
         let mut state = self.state.write().await;
@@ -65,7 +72,7 @@ impl IdentityCache {
             state.entries.insert(address, identity.clone());
         }
         state.generation = state.generation.wrapping_add(1);
-        Ok(())
+        Ok(true)
     }
 
     pub(super) async fn remove_container(&self, id: &str, name: &str) {
@@ -125,19 +132,19 @@ pub(super) async fn lookup_container_by_pid(
         .map(|(identity, _)| identity))
 }
 
-/// Extract a Docker short ID from cgroup v1, systemd cgroup v2, or Docker
+/// Extract the full Docker container ID from cgroup v1, systemd cgroup v2, or Docker
 /// Desktop-style cgroup paths. Docker container IDs are exactly 64 hex bytes.
 fn extract_container_id_from_cgroup(content: &str) -> Option<String> {
     for line in content.lines() {
         if let Some(candidate) = line.split(":/docker/").nth(1) {
-            if let Some(id) = short_container_id(candidate.trim().trim_end_matches('/')) {
+            if let Some(id) = full_container_id(candidate.trim().trim_end_matches('/')) {
                 return Some(id);
             }
         }
         if let Some(id) = line
             .strip_suffix(".scope")
             .and_then(|base| base.rsplit_once("docker-").map(|(_, candidate)| candidate))
-            .and_then(short_container_id)
+            .and_then(full_container_id)
         {
             return Some(id);
         }
@@ -145,7 +152,7 @@ fn extract_container_id_from_cgroup(content: &str) -> Option<String> {
             .split(':')
             .next_back()
             .and_then(|path| path.rsplit('/').next())
-            .and_then(short_container_id)
+            .and_then(full_container_id)
         {
             return Some(id);
         }
@@ -153,12 +160,19 @@ fn extract_container_id_from_cgroup(content: &str) -> Option<String> {
     None
 }
 
-fn short_container_id(candidate: &str) -> Option<String> {
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<operation::DockerOperationError>()
+        .and_then(operation::DockerOperationError::status_code)
+        == Some(404)
+}
+
+fn full_container_id(candidate: &str) -> Option<String> {
     (candidate.len() == 64
         && candidate
             .chars()
             .all(|character| character.is_ascii_hexdigit()))
-    .then(|| candidate[..12].to_ascii_lowercase())
+    .then(|| candidate.to_ascii_lowercase())
 }
 
 async fn load_managed_identities(
@@ -297,6 +311,24 @@ impl NetworkAddress for bollard::models::EndpointSettings {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_404_counts_as_a_container_that_is_gone() {
+        let engine = |status_code| {
+            anyhow::Error::from(operation::DockerOperationError::Engine {
+                operation: "inspect managed container x".to_string(),
+                source: bollard::errors::Error::DockerResponseServerError {
+                    status_code,
+                    message: "test".to_string(),
+                },
+            })
+        };
+        assert!(is_not_found(&engine(404)));
+        assert!(!is_not_found(&engine(500)));
+        assert!(!is_not_found(&anyhow::anyhow!(
+            "not attached to declared network"
+        )));
+    }
+
     struct TestEndpoint {
         ipv4: Option<String>,
         ipv6: Option<String>,
@@ -359,15 +391,23 @@ mod tests {
     #[test]
     fn extracts_ids_from_supported_cgroup_formats() {
         let full_id = "abc123def4567890aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let upper = full_id.to_ascii_uppercase();
+        assert_eq!(
+            extract_container_id_from_cgroup(&format!("0::/docker/{upper}\n")),
+            Some(full_id.to_string())
+        );
         assert_eq!(full_id.len(), 64);
         for content in [
             format!("12:memory:/docker/{full_id}\n"),
             format!("0::/system.slice/docker-{full_id}.scope\n"),
             format!("0::/../{full_id}\n"),
         ] {
+            // The full ID: Docker resolves a 12-character reference as a
+            // container name before an ID prefix, so a short ID could name
+            // a different container.
             assert_eq!(
                 extract_container_id_from_cgroup(&content),
-                Some("abc123def456".to_string())
+                Some(full_id.to_string())
             );
         }
     }

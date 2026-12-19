@@ -2,6 +2,7 @@
 
 mod api_commands;
 mod cli;
+mod connection_limit;
 mod daemon_client;
 mod daemon_commands;
 mod docker_support;

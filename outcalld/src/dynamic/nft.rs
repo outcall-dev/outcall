@@ -17,6 +17,12 @@ const NFT_FAMILY: &str = "inet";
 const NFT_TABLE: &str = "outcall";
 const NFT_CHAIN: &str = "forward";
 
+/// nft refused the command, so nothing was committed: nft applies each
+/// command as one transaction.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct InsertRejected(pub(super) String);
+
 #[async_trait]
 pub(super) trait NftController: Send + Sync {
     async fn insert(
@@ -120,9 +126,10 @@ async fn nft_insert(
 ) -> Result<u64> {
     let is_ipv6 = is_ipv6_addr(dst_ip);
     if src_ip.is_ipv6() != is_ipv6 {
-        anyhow::bail!(
+        return Err(InsertRejected(format!(
             "source address {src_ip} and destination {dst_ip} use different address families"
-        );
+        ))
+        .into());
     }
     let ip_prefix = if is_ipv6 { "ip6" } else { "ip" };
     let src_ip = src_ip.to_string();
@@ -155,10 +162,11 @@ async fn nft_insert(
     )
     .await?;
     if !output.status.success() {
-        anyhow::bail!(
+        return Err(InsertRejected(format!(
             "nft insert failed: {}",
             String::from_utf8_lossy(&output.stderr)
-        );
+        ))
+        .into());
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);

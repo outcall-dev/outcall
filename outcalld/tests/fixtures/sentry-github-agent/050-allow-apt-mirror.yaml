@@ -1,10 +1,10 @@
 version: "1"
-# apt over HTTP and HTTPS to the distro mirror. Uses direct_ip egress
-# because apt opens a raw socket per index file and does its own
-# range requests — the proxy would interfere with parallel fetches.
+# apt through the proxy to the distro mirror.
 #
-# direct_ip means the daemon inserts an nftables allow for each IP
-# returned by DNS for the mirror hostname, scoped to ports 80/443.
+# apt can also reach the mirror directly: the DNS rule
+# allow-dns-apt-mirror in 020 uses direct_ip egress, which inserts an
+# nftables accept for each address the lookup returns. egress settings
+# only take effect on the DNS path, so this proxy rule carries none.
 rules:
   - id: allow-apt-mirror
     description: "Agent may install packages from the configured apt mirror"
@@ -17,6 +17,3 @@ rules:
       )
     action: allow
     log: true
-    egress:
-      mode: direct_ip
-      ports: [80, 443]

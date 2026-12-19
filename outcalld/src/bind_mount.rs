@@ -81,15 +81,42 @@ fn validate_container_destination(destination: &str) -> Result<()> {
     Ok(())
 }
 
+/// Every host path `path` may name: the lexically cleaned form (what Docker
+/// mounts), the kernel's resolution of the raw path, and the resolution of
+/// the cleaned form through its nearest existing ancestor (Docker creates a
+/// missing bind source, following any symlink on the way).
 fn path_identities(path: &Path) -> Result<Vec<PathBuf>> {
     let lexical = lexical_absolute(path)?;
+    let resolved_lexical = resolve_through_existing_ancestor(&lexical);
     let mut identities = vec![lexical];
-    if let Ok(canonical) = std::fs::canonicalize(path) {
-        if !identities.contains(&canonical) {
-            identities.push(canonical);
+    for candidate in [std::fs::canonicalize(path).ok(), resolved_lexical]
+        .into_iter()
+        .flatten()
+    {
+        if !identities.contains(&candidate) {
+            identities.push(candidate);
         }
     }
     Ok(identities)
+}
+
+/// Canonicalize the longest existing prefix of a `..`-free absolute path and
+/// append the components that do not exist yet.
+fn resolve_through_existing_ancestor(lexical: &Path) -> Option<PathBuf> {
+    let mut existing = lexical;
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(existing) {
+            return Some(
+                missing
+                    .iter()
+                    .rev()
+                    .fold(canonical, |path, name| path.join(name)),
+            );
+        }
+        missing.push(existing.file_name()?);
+        existing = existing.parent()?;
+    }
 }
 
 fn lexical_absolute(path: &Path) -> Result<PathBuf> {
@@ -159,6 +186,30 @@ mod tests {
         let mount = format!("{}:/host.sock", alias.display());
 
         assert!(validate_bind_mounts(&[mount], &[protected]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_ancestor_reached_through_a_missing_component() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let run = temp.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        let protected = run.join("docker.sock");
+        std::fs::write(&protected, "socket placeholder").unwrap();
+        let link = temp.path().join("link");
+        symlink(&run, &link).unwrap();
+
+        // Docker cleans `link/missing/..` to `link`, which follows the
+        // symlink to the directory holding the protected socket.
+        let mount = format!("{}/missing/..:/x", link.display());
+        assert!(validate_bind_mounts(&[mount], std::slice::from_ref(&protected)).is_err());
+
+        // A source that does not exist yet is resolved through its nearest
+        // existing ancestor, the way Docker creates it.
+        let created = format!("{}/new/..:/x", link.display());
+        assert!(validate_bind_mounts(&[created], &[protected]).is_err());
     }
 
     #[test]

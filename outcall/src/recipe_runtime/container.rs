@@ -42,7 +42,7 @@ pub(super) fn launch_managed_recipe_container(
         .transpose()?;
 
     let mut volumes = vec![format!("{}:{}", project_dir.display(), workspace)];
-    volumes.extend(config.volumes.clone());
+    volumes.extend(resolve_host_bind_sources(&config.volumes)?);
     volumes.push(protected_outcall_mount(&project_dir, &workspace)?);
 
     let env = (!config.env.is_empty()).then(|| {
@@ -219,6 +219,70 @@ pub(crate) fn is_container_name_conflict(error: &str) -> bool {
         && error.contains("already in use")
 }
 
+/// Resolve symlinks in absolute bind sources on the host, where Docker will
+/// resolve them. A containerized outcalld cannot see host paths, so it can only
+/// check the protected-path deny list against a path that is already real.
+fn resolve_host_bind_sources(volumes: &[String]) -> Result<Vec<String>> {
+    volumes
+        .iter()
+        .map(|mount| {
+            let (source, rest) = mount.split_once(':').unwrap_or((mount.as_str(), ""));
+            if !Path::new(source).is_absolute() {
+                return Ok(mount.clone());
+            }
+            let resolved = resolve_host_path(Path::new(source))
+                .with_context(|| format!("failed to resolve bind mount source {source:?}"))?;
+            let resolved = resolved.to_str().with_context(|| {
+                format!("bind mount source {source:?} resolves to a non-UTF-8 path")
+            })?;
+            if resolved.contains(':') {
+                anyhow::bail!(
+                    "bind mount source {source:?} resolves to {resolved:?}, which contains ':'"
+                );
+            }
+            Ok(if mount.contains(':') {
+                format!("{resolved}:{rest}")
+            } else {
+                resolved.to_string()
+            })
+        })
+        .collect()
+}
+
+/// Clean `..` lexically (as Docker does), then canonicalize the longest
+/// existing prefix and append the components Docker would create.
+fn resolve_host_path(source: &Path) -> Result<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
+
+    let mut lexical = PathBuf::from("/");
+    for component in source.components() {
+        match component {
+            Component::Normal(name) => lexical.push(name),
+            Component::ParentDir => {
+                if !lexical.pop() {
+                    anyhow::bail!("path escapes the filesystem root");
+                }
+            }
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    let mut existing = lexical.as_path();
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(existing) {
+            return Ok(missing
+                .iter()
+                .rev()
+                .fold(canonical, |path, name| path.join(name)));
+        }
+        let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
+            return Ok(lexical);
+        };
+        missing.push(name);
+        existing = parent;
+    }
+}
+
 pub(crate) fn protected_outcall_mount(project_dir: &Path, workspace: &str) -> Result<String> {
     let source = existing_secure_subdir(project_dir, Path::new(".outcall"))?
         .context("project .outcall directory does not exist")?;
@@ -322,6 +386,37 @@ pub(super) fn recipe_smoke_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_sources_are_resolved_on_the_host() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(temp.path()).unwrap();
+        let run = real.join("run");
+        std::fs::create_dir(&run).unwrap();
+        let link = real.join("cache");
+        symlink(&run, &link).unwrap();
+
+        let resolved = resolve_host_bind_sources(&[
+            format!("{}:/cache:ro", link.display()),
+            format!("{}/missing/..:/x", link.display()),
+            format!("{}/new:/new", link.display()),
+            "agent-cache:/home/agent/.cache".to_string(),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            resolved,
+            vec![
+                format!("{}:/cache:ro", run.display()),
+                format!("{}:/x", run.display()),
+                format!("{}/new:/new", run.display()),
+                "agent-cache:/home/agent/.cache".to_string(),
+            ]
+        );
+    }
 
     #[test]
     fn cpu_share_parser_enforces_docker_minimum() {

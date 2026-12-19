@@ -147,6 +147,14 @@ pub(super) fn request_body_length(
     {
         return Err(RequestError::UnsupportedFraming);
     }
+    // Hop-by-hop stripping removes every header the Connection field names.
+    // Nominating Content-Length or Host would forward the body unframed (so
+    // the upstream parses it as a request policy never saw) or drop the
+    // authority policy evaluated. RFC 9110 §7.6.1 forbids both.
+    let connection_tokens = connection_header_tokens(headers);
+    if connection_tokens.contains("content-length") || connection_tokens.contains("host") {
+        return Err(RequestError::UnsupportedFraming);
+    }
     let mut values = header_values(headers, "content-length");
     let Some(value) = values.next() else {
         return Ok(0);
@@ -211,11 +219,27 @@ fn parse_authority(value: &str, default_port: u16) -> Result<(String, u16), Requ
         return Err(RequestError::Malformed);
     }
     let host = normalized_url_host(&url)?;
-    let port = url.port().unwrap_or(default_port);
+    // The url crate drops an explicit port equal to the scheme default, so
+    // "host:80" would otherwise fall back to `default_port` (443 for CONNECT).
+    let port = match url.port() {
+        Some(port) => port,
+        None if has_explicit_port(value) => 80,
+        None => default_port,
+    };
     if port == 0 {
         return Err(RequestError::Malformed);
     }
     Ok((host, port))
+}
+
+/// True when an authority ends in `:digits` after the host, including after
+/// a bracketed IPv6 literal.
+fn has_explicit_port(authority: &str) -> bool {
+    authority.rsplit_once(':').is_some_and(|(host, port)| {
+        !port.is_empty()
+            && port.bytes().all(|byte| byte.is_ascii_digit())
+            && (host.ends_with(']') || !host.contains(':'))
+    })
 }
 
 fn normalized_url_host(url: &url::Url) -> Result<String, RequestError> {
@@ -330,6 +354,42 @@ mod tests {
             10
         )
         .is_err());
+    }
+
+    #[test]
+    fn connect_target_keeps_an_explicit_port_80() {
+        assert_eq!(parse_connect_target("example.com:80").unwrap().port, 80);
+        assert_eq!(parse_connect_target("[2001:db8::1]:80").unwrap().port, 80);
+        assert_eq!(parse_connect_target("example.com:8443").unwrap().port, 8443);
+        assert_eq!(parse_connect_target("example.com").unwrap().port, 443);
+        assert_eq!(parse_connect_target("[2001:db8::1]").unwrap().port, 443);
+    }
+
+    #[test]
+    fn idn_hosts_use_the_same_punycode_form_as_dns() {
+        let target = parse_absolute_http_uri("http://B\u{fc}cher.Example/").unwrap();
+        assert_eq!(target.host, "xn--bcher-kva.example");
+    }
+
+    #[test]
+    fn connection_cannot_nominate_framing_or_host_headers() {
+        for nominated in ["content-length", "Host", "close, Content-Length"] {
+            let headers = vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("Content-Length".to_string(), "5".to_string()),
+                ("Connection".to_string(), nominated.to_string()),
+            ];
+            assert_eq!(
+                request_body_length(&headers, 10),
+                Err(RequestError::UnsupportedFraming),
+                "Connection: {nominated}"
+            );
+        }
+        let keep_alive = vec![
+            ("Content-Length".to_string(), "5".to_string()),
+            ("Connection".to_string(), "keep-alive, x-trace".to_string()),
+        ];
+        assert_eq!(request_body_length(&keep_alive, 10), Ok(5));
     }
 
     #[test]

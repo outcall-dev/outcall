@@ -2,6 +2,10 @@ const REFRESH_INTERVAL_MS = 5000;
 let token = "";
 let refreshPromise = null;
 let refreshIntervalId = null;
+// Pending requests rendered into the table, and the requests whose YAML the
+// operator has expanded, so a poll does not rebuild what they are reviewing.
+let renderedRequests = null;
+const openReviews = new Set();
 
 const endpoints = {
   bridge: "/api/v1/bridge",
@@ -193,13 +197,19 @@ function renderRules(rules) {
   replaceRows("rules-body", rows, 4, "No static rules loaded; default deny is active");
 }
 
-function requestRuleCell(ruleFile) {
+function requestRuleCell(request) {
   const cell = document.createElement("td");
   const details = document.createElement("details");
   const summary = document.createElement("summary");
   const contents = document.createElement("pre");
   summary.textContent = "Review YAML";
-  contents.textContent = ruleFile;
+  summary.setAttribute("aria-label", `Review YAML for rule request ${request.id}`);
+  contents.textContent = request.rule_file;
+  details.open = openReviews.has(request.id);
+  details.addEventListener("toggle", () => {
+    if (details.open) openReviews.add(request.id);
+    else openReviews.delete(request.id);
+  });
   details.append(summary, contents);
   cell.appendChild(details);
   return cell;
@@ -215,12 +225,14 @@ function requestActions(request) {
   approve.dataset.requestId = request.id;
   approve.dataset.requestAction = "approve";
   approve.textContent = "Approve";
+  approve.setAttribute("aria-label", `Approve rule request ${request.id}`);
   const reject = document.createElement("button");
   reject.type = "button";
   reject.className = "button button-reject";
   reject.dataset.requestId = request.id;
   reject.dataset.requestAction = "reject";
   reject.textContent = "Reject";
+  reject.setAttribute("aria-label", `Reject rule request ${request.id}`);
   actions.append(approve, reject);
   cell.appendChild(actions);
   return cell;
@@ -228,12 +240,35 @@ function requestActions(request) {
 
 function renderRequests(requests) {
   setText("requests-meta", plural(requests.length, "pending request"));
+  // Rebuilding unchanged rows on every poll would collapse the YAML an
+  // operator is reviewing and drop keyboard focus from the review buttons.
+  const signature = JSON.stringify(requests.map((request) => [request.id, request.container_id, request.rule_file]));
+  if (signature === renderedRequests) return;
+
+  const active = document.activeElement;
+  const focused = active?.dataset?.requestAction
+    ? { id: active.dataset.requestId, action: active.dataset.requestAction }
+    : null;
+  const pending = new Set(requests.map((request) => request.id));
+  for (const id of [...openReviews]) {
+    if (!pending.has(id)) openReviews.delete(id);
+  }
+
   const rows = requests.map((request) => {
     const row = document.createElement("tr");
-    row.append(codeCell(request.id), codeCell(request.container_id), requestRuleCell(request.rule_file), requestActions(request));
+    row.append(codeCell(request.id), codeCell(request.container_id), requestRuleCell(request), requestActions(request));
     return row;
   });
   replaceRows("requests-body", rows, 4, "No pending rule requests");
+  renderedRequests = signature;
+
+  if (focused) {
+    const buttons = byId("requests-body").querySelectorAll("[data-request-action]");
+    const match = [...buttons].find(
+      (button) => button.dataset.requestId === focused.id && button.dataset.requestAction === focused.action,
+    );
+    match?.focus();
+  }
 }
 
 function renderCache(cache) {
@@ -257,6 +292,7 @@ function renderError(key, error) {
     requests: ["requests-body", 4],
     cache: ["cache-body", 3],
   };
+  if (key === "requests") renderedRequests = null;
   if (tables[key]) setTableMessage(tables[key][0], tables[key][1], `Unavailable: ${error.message}`, true);
   if (key === "bridge") setText("bridge-detail", `Unavailable: ${error.message}`);
   if (key === "dns") setText("dns-detail", `Unavailable: ${error.message}`);

@@ -128,14 +128,33 @@ pub(crate) fn cmd_container_stop(socket: &str, name: &str, timeout: Option<i64>)
     };
     let result: ContainerStopResult =
         response_data(&http_post_json(socket, "/api/v1/container/stop", &request)?)?;
-    println!("Container \"{}\" stopped.", result.name);
+    println!("{}", stop_message(&result));
     Ok(())
 }
 
 pub(crate) fn cmd_container_remove(socket: &str, name: &str, force: bool) -> Result<()> {
     let result = container_remove_request(socket, name, force)?;
-    println!("Container \"{}\" removed.", result.name);
+    println!("{}", remove_message(&result));
     Ok(())
+}
+
+fn stop_message(result: &ContainerStopResult) -> String {
+    if result.stopped {
+        format!("Container \"{}\" stopped.", result.name)
+    } else {
+        format!("Container \"{}\" was not running.", result.name)
+    }
+}
+
+fn remove_message(result: &ContainerRemoveResult) -> String {
+    if result.removed {
+        format!("Container \"{}\" removed.", result.name)
+    } else {
+        format!(
+            "Container \"{}\" does not exist (nothing to remove).",
+            result.name
+        )
+    }
 }
 
 pub(crate) fn container_remove_request(
@@ -162,4 +181,38 @@ pub(crate) fn cmd_container_pull(socket: &str, image: &str) -> Result<()> {
         response_data(&http_post_json(socket, "/api/v1/container/pull", &request)?)?;
     println!("Image \"{}\" pulled.", result.image);
     Ok(())
+}
+
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+
+    #[test]
+    fn stop_and_remove_report_what_happened() {
+        let stop = |stopped| ContainerStopResult {
+            name: "project-1".to_string(),
+            stopped,
+        };
+        assert_eq!(
+            stop_message(&stop(true)),
+            "Container \"project-1\" stopped."
+        );
+        assert_eq!(
+            stop_message(&stop(false)),
+            "Container \"project-1\" was not running."
+        );
+
+        let remove = |removed| ContainerRemoveResult {
+            name: "project-1".to_string(),
+            removed,
+        };
+        assert_eq!(
+            remove_message(&remove(true)),
+            "Container \"project-1\" removed."
+        );
+        assert_eq!(
+            remove_message(&remove(false)),
+            "Container \"project-1\" does not exist (nothing to remove)."
+        );
+    }
 }

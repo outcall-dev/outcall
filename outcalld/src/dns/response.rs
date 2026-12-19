@@ -26,6 +26,22 @@ pub(super) async fn send_nxdomain<R: ResponseHandler>(
         .unwrap_or_else(|_| fallback_header(&request.metadata, ResponseCode::NXDomain, true, true))
 }
 
+/// Relays an upstream negative answer: NXDOMAIN, or NOERROR with no records
+/// (NODATA). Unlike the policy NXDOMAIN above, it is not authoritative.
+pub(super) async fn send_upstream_negative<R: ResponseHandler>(
+    request: &Request,
+    response_code: ResponseCode,
+    mut response_handle: R,
+) -> ResponseInfo {
+    let builder = MessageResponseBuilder::from_message_request(request);
+    let metadata = response_metadata(&request.metadata, response_code, false, true);
+    let response = builder.build_no_records(metadata);
+    response_handle
+        .send_response(response)
+        .await
+        .unwrap_or_else(|_| fallback_header(&request.metadata, response_code, false, true))
+}
+
 pub(super) async fn send_servfail<R: ResponseHandler>(
     request: &Request,
     mut response_handle: R,

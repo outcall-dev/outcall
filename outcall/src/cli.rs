@@ -120,7 +120,7 @@ pub(crate) enum Commands {
         /// Overwrite existing generated files
         #[arg(long)]
         force: bool,
-        /// Do not pull or build; require the selected image to exist locally
+        /// Never build the recipe image; use an existing image, or pull one only when auto_pull is set
         #[arg(long)]
         no_build: bool,
         /// How to transfer provider auth/config into the container
@@ -140,7 +140,7 @@ pub(crate) enum Commands {
         /// Overwrite existing generated files
         #[arg(long)]
         force: bool,
-        /// Do not pull or build; require the selected image to exist locally
+        /// Never build the recipe image; use an existing image, or pull one only when auto_pull is set
         #[arg(long)]
         no_build: bool,
         /// How to transfer provider auth/config into the container
@@ -247,7 +247,7 @@ pub(crate) enum RecipeAction {
     Test {
         /// Recipe ID, e.g. claude or codex
         id: String,
-        /// Do not pull or build; require the selected image to exist locally
+        /// Never build the recipe image; use an existing image, or pull one only when auto_pull is set
         #[arg(long)]
         no_build: bool,
         /// How to transfer provider auth/config into the container

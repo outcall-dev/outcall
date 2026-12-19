@@ -15,13 +15,18 @@ pub(crate) struct AuthStageResult {
     pub(crate) effective_mode: RecipeAuthMode,
 }
 
+/// Only a declared portable credential file counts as host authentication
+/// (S014 FR-005); provider configuration such as `settings.json` does not.
 pub(crate) fn recipe_has_user_auth_paths(recipe: &outcall::recipes::Recipe) -> bool {
-    recipe
-        .user_paths
-        .iter()
-        .chain(recipe.global_config_paths.iter())
-        .map(|path| outcall::recipes::expanded_path(path))
-        .any(|path| path.exists())
+    outcall::recipes::has_host_credential_file(recipe)
+}
+
+#[cfg(test)]
+fn recipe_has_user_auth_paths_in(
+    recipe: &outcall::recipes::Recipe,
+    home: &std::path::Path,
+) -> bool {
+    outcall::recipes::has_credential_file_in_home(recipe, home)
 }
 
 pub(crate) fn recipe_agent_config(
@@ -300,6 +305,34 @@ mod tests {
     use super::*;
     use home::{container_home_path, valid_container_home};
     use preference::load_auth_preference;
+
+    #[test]
+    fn provider_config_alone_does_not_select_copy_auth() {
+        for (id, config, credential) in [
+            (
+                "claude",
+                ".claude/settings.json",
+                ".claude/.credentials.json",
+            ),
+            ("codex", ".codex/config.toml", ".codex/auth.json"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let recipe = outcall::recipes::get_recipe(id).unwrap();
+            let config = home.path().join(config);
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            std::fs::write(&config, "{}").unwrap();
+
+            let has_auth = recipe_has_user_auth_paths_in(recipe, home.path());
+            assert!(!has_auth, "{id}: configuration counted as auth");
+            assert_eq!(
+                resolve_recipe_auth_mode(RecipeAuthMode::Auto, None, false, has_auth),
+                RecipeAuthMode::EnvOnly
+            );
+
+            std::fs::write(home.path().join(credential), "{}").unwrap();
+            assert!(recipe_has_user_auth_paths_in(recipe, home.path()), "{id}");
+        }
+    }
 
     #[test]
     fn recipe_config_loads_project_overrides_and_cli_detach() {

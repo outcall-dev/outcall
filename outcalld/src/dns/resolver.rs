@@ -2,7 +2,9 @@ use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Context, Result};
 use hickory_net::runtime::TokioRuntimeProvider;
-use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::config::{
+    NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts, ServerOrderingStrategy,
+};
 use hickory_resolver::TokioResolver;
 use tracing::warn;
 
@@ -24,16 +26,25 @@ pub(super) fn build(upstreams: &[SocketAddr]) -> Result<TokioResolver> {
     let name_servers = effective.iter().copied().map(name_server_config).collect();
     let config = ResolverConfig::from_parts(None, vec![], name_servers);
     let mut options = ResolverOpts::default();
+    // outcalld owns caching so `dns flush` and rule reloads take effect
+    // immediately (S007-FR-018).
     options.cache_size = 0;
     options.ndots = 0;
+    // Answer only from the configured upstreams, never the host's hosts file
+    // (S007-FR-011), and try them in the order given (S007-FR-014).
+    options.use_hosts_file = ResolveHosts::Never;
+    options.server_ordering_strategy = ServerOrderingStrategy::UserProvidedOrder;
 
     TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
+        .with_options(options)
         .build()
         .map_err(|error| anyhow::anyhow!("DNS resolver build failed: {error}"))
 }
 
 fn name_server_config(address: SocketAddr) -> NameServerConfig {
-    let mut config = NameServerConfig::udp(address.ip());
+    // UDP first, TCP on the same port when an answer comes back truncated
+    // (S007-FR-020). A UDP-only server turns a TC answer into SERVFAIL.
+    let mut config = NameServerConfig::udp_and_tcp(address.ip());
     for connection in &mut config.connections {
         connection.port = address.port();
     }
@@ -77,7 +88,40 @@ pub fn container_resolv_conf(gateway_ip: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn upstream_resolver_applies_outcall_options() {
+        let resolver = build(&["127.0.0.1:53".parse().unwrap()]).unwrap();
+        let options = resolver.options();
+        // outcalld keeps its own flushable cache (S007-FR-018).
+        assert_eq!(options.cache_size, 0);
+        assert_eq!(options.ndots, 0);
+        // Answers come from the configured upstreams only (S007-FR-011).
+        assert_eq!(options.use_hosts_file, ResolveHosts::Never);
+        // Upstreams are tried in the configured order (S007-FR-014).
+        assert_eq!(
+            options.server_ordering_strategy,
+            ServerOrderingStrategy::UserProvidedOrder
+        );
+    }
+
     use super::*;
+
+    #[test]
+    fn upstreams_have_udp_then_tcp_on_the_given_port() {
+        let config = name_server_config("127.0.0.1:5353".parse().unwrap());
+        let protocols: Vec<_> = config
+            .connections
+            .iter()
+            .map(|connection| (connection.protocol.to_protocol(), connection.port))
+            .collect();
+        assert_eq!(
+            protocols,
+            vec![
+                (hickory_net::xfer::Protocol::Udp, 5353),
+                (hickory_net::xfer::Protocol::Tcp, 5353),
+            ]
+        );
+    }
 
     #[test]
     fn parses_upstream_addresses_and_defaults_to_port_53() {
@@ -97,8 +141,11 @@ mod tests {
     fn resolver_configuration_preserves_custom_port() {
         let config = name_server_config("[2001:db8::1]:5353".parse().unwrap());
         assert_eq!(config.ip, "2001:db8::1".parse::<IpAddr>().unwrap());
-        assert_eq!(config.connections.len(), 1);
-        assert_eq!(config.connections[0].port, 5353);
+        assert_eq!(config.connections.len(), 2);
+        assert!(config
+            .connections
+            .iter()
+            .all(|connection| connection.port == 5353));
     }
 
     #[test]
