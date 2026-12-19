@@ -203,6 +203,8 @@ fn docker_curl_command(
         "--raw",
         "--http1.1",
         "--path-as-is",
+        // Paths can come from the dashboard; never expand [] or {} globs.
+        "--globoff",
         "--max-time",
         "25",
         "--unix-socket",
@@ -434,6 +436,7 @@ mod tests {
                 .any(|args| args == ["exec", "-i", "outcall-daemon"])
         );
         assert!(args.windows(2).any(|args| args == ["--request", "POST"]));
+        assert!(args.iter().any(|arg| arg == "--globoff"));
         assert!(args.windows(2).any(|args| args == ["--data-binary", "@-"]));
         assert!(
             args.windows(2)
