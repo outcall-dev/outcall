@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -14,7 +13,7 @@ use crate::rules::RuleEngine;
 
 use super::context::http_context;
 use super::http::{
-    parse_connect_target, request_body_length, require_matching_host, ParsedRequest,
+    parse_connect_target, policy_headers, request_body_length, require_matching_host, ParsedRequest,
 };
 use super::io::{read_client_hello_record, relay_with_idle_timeout, write_error_logged};
 use super::tls::extract_sni;
@@ -60,6 +59,8 @@ pub(super) async fn handle(
         return;
     }
 
+    // S006-FR-007.d: CONNECT policy sees the CONNECT request's own headers.
+    let connect_headers = policy_headers(&request.headers);
     let rule_set = rule_engine.snapshot().await;
     let prelim = RuleEngine::evaluate_snapshot_with_egress(
         &rule_set,
@@ -67,7 +68,7 @@ pub(super) async fn handle(
             "CONNECT",
             &host,
             "/",
-            &HashMap::new(),
+            &connect_headers,
             port,
             0,
             agent_name.as_deref(),
@@ -141,7 +142,7 @@ pub(super) async fn handle(
                 "CONNECT",
                 &eval_host,
                 "/",
-                &HashMap::new(),
+                &connect_headers,
                 port,
                 0,
                 agent_name.as_deref(),

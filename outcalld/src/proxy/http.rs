@@ -219,11 +219,27 @@ fn parse_authority(value: &str, default_port: u16) -> Result<(String, u16), Requ
         return Err(RequestError::Malformed);
     }
     let host = normalized_url_host(&url)?;
-    let port = url.port().unwrap_or(default_port);
+    // The url crate drops an explicit port equal to the scheme default, so
+    // "host:80" would otherwise fall back to `default_port` (443 for CONNECT).
+    let port = match url.port() {
+        Some(port) => port,
+        None if has_explicit_port(value) => 80,
+        None => default_port,
+    };
     if port == 0 {
         return Err(RequestError::Malformed);
     }
     Ok((host, port))
+}
+
+/// True when an authority ends in `:digits` after the host, including after
+/// a bracketed IPv6 literal.
+fn has_explicit_port(authority: &str) -> bool {
+    authority.rsplit_once(':').is_some_and(|(host, port)| {
+        !port.is_empty()
+            && port.bytes().all(|byte| byte.is_ascii_digit())
+            && (host.ends_with(']') || !host.contains(':'))
+    })
 }
 
 fn normalized_url_host(url: &url::Url) -> Result<String, RequestError> {
@@ -338,6 +354,15 @@ mod tests {
             10
         )
         .is_err());
+    }
+
+    #[test]
+    fn connect_target_keeps_an_explicit_port_80() {
+        assert_eq!(parse_connect_target("example.com:80").unwrap().port, 80);
+        assert_eq!(parse_connect_target("[2001:db8::1]:80").unwrap().port, 80);
+        assert_eq!(parse_connect_target("example.com:8443").unwrap().port, 8443);
+        assert_eq!(parse_connect_target("example.com").unwrap().port, 443);
+        assert_eq!(parse_connect_target("[2001:db8::1]").unwrap().port, 443);
     }
 
     #[test]
