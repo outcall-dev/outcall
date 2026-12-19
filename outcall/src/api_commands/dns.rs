@@ -10,7 +10,7 @@ use crate::daemon_client::{http_get, http_post, http_post_json};
 pub(crate) fn cmd_dns_status(socket: &str) -> Result<()> {
     let status: DnsFilterStatus = response_data(&http_get(socket, "/api/v1/dns")?)?;
     if !status.running {
-        println!("DNS Filter:     inactive (bridge not up)");
+        println!("DNS Filter:     inactive");
         return Ok(());
     }
 
