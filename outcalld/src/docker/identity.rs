@@ -132,19 +132,19 @@ pub(super) async fn lookup_container_by_pid(
         .map(|(identity, _)| identity))
 }
 
-/// Extract a Docker short ID from cgroup v1, systemd cgroup v2, or Docker
+/// Extract the full Docker container ID from cgroup v1, systemd cgroup v2, or Docker
 /// Desktop-style cgroup paths. Docker container IDs are exactly 64 hex bytes.
 fn extract_container_id_from_cgroup(content: &str) -> Option<String> {
     for line in content.lines() {
         if let Some(candidate) = line.split(":/docker/").nth(1) {
-            if let Some(id) = short_container_id(candidate.trim().trim_end_matches('/')) {
+            if let Some(id) = full_container_id(candidate.trim().trim_end_matches('/')) {
                 return Some(id);
             }
         }
         if let Some(id) = line
             .strip_suffix(".scope")
             .and_then(|base| base.rsplit_once("docker-").map(|(_, candidate)| candidate))
-            .and_then(short_container_id)
+            .and_then(full_container_id)
         {
             return Some(id);
         }
@@ -152,7 +152,7 @@ fn extract_container_id_from_cgroup(content: &str) -> Option<String> {
             .split(':')
             .next_back()
             .and_then(|path| path.rsplit('/').next())
-            .and_then(short_container_id)
+            .and_then(full_container_id)
         {
             return Some(id);
         }
@@ -167,12 +167,12 @@ fn is_not_found(error: &anyhow::Error) -> bool {
         == Some(404)
 }
 
-fn short_container_id(candidate: &str) -> Option<String> {
+fn full_container_id(candidate: &str) -> Option<String> {
     (candidate.len() == 64
         && candidate
             .chars()
             .all(|character| character.is_ascii_hexdigit()))
-    .then(|| candidate[..12].to_ascii_lowercase())
+    .then(|| candidate.to_ascii_lowercase())
 }
 
 async fn load_managed_identities(
@@ -391,15 +391,23 @@ mod tests {
     #[test]
     fn extracts_ids_from_supported_cgroup_formats() {
         let full_id = "abc123def4567890aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let upper = full_id.to_ascii_uppercase();
+        assert_eq!(
+            extract_container_id_from_cgroup(&format!("0::/docker/{upper}\n")),
+            Some(full_id.to_string())
+        );
         assert_eq!(full_id.len(), 64);
         for content in [
             format!("12:memory:/docker/{full_id}\n"),
             format!("0::/system.slice/docker-{full_id}.scope\n"),
             format!("0::/../{full_id}\n"),
         ] {
+            // The full ID: Docker resolves a 12-character reference as a
+            // container name before an ID prefix, so a short ID could name
+            // a different container.
             assert_eq!(
                 extract_container_id_from_cgroup(&content),
-                Some("abc123def456".to_string())
+                Some(full_id.to_string())
             );
         }
     }
