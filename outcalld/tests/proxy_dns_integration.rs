@@ -495,3 +495,74 @@ async fn dns_private_answer_without_opt_in_returns_servfail() {
     assert_eq!(ancount, 0);
     server.shutdown().await;
 }
+
+// ─── Truncated UDP answer → retried over TCP (S007-FR-020) ──────────────
+
+/// Answers every UDP query with TC set and no records, and the same query
+/// over TCP (same port) with a full answer. Returns how many TCP queries it
+/// answered.
+async fn spawn_truncating_dns_upstream() -> (SocketAddr, tokio::task::JoinHandle<usize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let socket = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind truncating DNS upstream");
+    let address = socket
+        .local_addr()
+        .expect("truncating DNS upstream address");
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .expect("bind TCP on the truncating upstream's port");
+    tokio::spawn(async move {
+        let mut buffer = [0_u8; 2_048];
+        while let Ok((length, peer)) = socket.recv_from(&mut buffer).await {
+            let mut response = build_dns_a_response(&buffer[..length]);
+            response.truncate(response.len() - 16);
+            response[2] |= 0x02; // TC
+            response[6..8].copy_from_slice(&0_u16.to_be_bytes());
+            let _ = socket.send_to(&response, peer).await;
+        }
+    });
+    let task = tokio::spawn(async move {
+        let mut served = 0;
+        while let Ok(Ok((mut stream, _))) =
+            tokio::time::timeout(Duration::from_secs(3), listener.accept()).await
+        {
+            let mut length = [0_u8; 2];
+            if stream.read_exact(&mut length).await.is_err() {
+                continue;
+            }
+            let mut query = vec![0_u8; u16::from_be_bytes(length) as usize];
+            if stream.read_exact(&mut query).await.is_err() {
+                continue;
+            }
+            let response = build_dns_a_response(&query);
+            let mut framed = (response.len() as u16).to_be_bytes().to_vec();
+            framed.extend_from_slice(&response);
+            stream
+                .write_all(&framed)
+                .await
+                .expect("send TCP DNS response");
+            served += 1;
+        }
+        served
+    });
+    (address, task)
+}
+
+#[tokio::test]
+async fn dns_truncated_upstream_answer_is_retried_over_tcp() {
+    let (_keep_dir, rules) = rule_engine_from_yaml(ALLOW_ALL_DNS);
+    let (upstream, tcp_task) = spawn_truncating_dns_upstream().await;
+    let (server, addr) = spawn_dns_server_with_upstreams(rules, vec![upstream]).await;
+
+    let resp = dns_query(addr, "large.example", QTYPE_A).await;
+    let (_, _, rcode, _) = parse_dns_header(&resp).expect("parse response");
+    assert_eq!(
+        rcode, RCODE_NOERROR,
+        "a truncated UDP answer must be retried over TCP, got rcode={rcode}"
+    );
+    assert_eq!(assert_resp_noerror(&resp, "large.example"), 1);
+    server.shutdown().await;
+    assert_eq!(tcp_task.await.expect("TCP upstream task"), 1);
+}

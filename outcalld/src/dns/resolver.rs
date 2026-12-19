@@ -42,7 +42,9 @@ pub(super) fn build(upstreams: &[SocketAddr]) -> Result<TokioResolver> {
 }
 
 fn name_server_config(address: SocketAddr) -> NameServerConfig {
-    let mut config = NameServerConfig::udp(address.ip());
+    // UDP first, TCP on the same port when an answer comes back truncated
+    // (S007-FR-020). A UDP-only server turns a TC answer into SERVFAIL.
+    let mut config = NameServerConfig::udp_and_tcp(address.ip());
     for connection in &mut config.connections {
         connection.port = address.port();
     }
@@ -105,6 +107,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn upstreams_have_udp_then_tcp_on_the_given_port() {
+        let config = name_server_config("127.0.0.1:5353".parse().unwrap());
+        let protocols: Vec<_> = config
+            .connections
+            .iter()
+            .map(|connection| (connection.protocol.to_protocol(), connection.port))
+            .collect();
+        assert_eq!(
+            protocols,
+            vec![
+                (hickory_net::xfer::Protocol::Udp, 5353),
+                (hickory_net::xfer::Protocol::Tcp, 5353),
+            ]
+        );
+    }
+
+    #[test]
     fn parses_upstream_addresses_and_defaults_to_port_53() {
         assert_eq!(
             parse_upstream_arg("1.1.1.1,8.8.8.8:5353,2001:db8::1,[2001:db8::2]:5353"),
@@ -122,8 +141,11 @@ mod tests {
     fn resolver_configuration_preserves_custom_port() {
         let config = name_server_config("[2001:db8::1]:5353".parse().unwrap());
         assert_eq!(config.ip, "2001:db8::1".parse::<IpAddr>().unwrap());
-        assert_eq!(config.connections.len(), 1);
-        assert_eq!(config.connections[0].port, 5353);
+        assert_eq!(config.connections.len(), 2);
+        assert!(config
+            .connections
+            .iter()
+            .all(|connection| connection.port == 5353));
     }
 
     #[test]
