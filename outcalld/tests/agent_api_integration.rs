@@ -10,10 +10,14 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+
+use common::DaemonGuard;
+
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -67,7 +71,7 @@ async fn spawn_daemon(
     host_socket: &Path,
     agent_socket: &Path,
     rules_dir: &Path,
-) -> Result<(Child, String, String)> {
+) -> Result<(DaemonGuard, String, String)> {
     // Capture stderr so the readiness probe can surface the daemon's
     // exit reason if it dies before binding. Silent failure here
     // surfaces as "connect: ENOENT" later, with no clue why.
@@ -124,7 +128,7 @@ async fn spawn_daemon(
 
     let host = host_socket.to_string_lossy().to_string();
     let agent = agent_socket.to_string_lossy().to_string();
-    Ok((daemon, host, agent))
+    Ok((DaemonGuard(daemon), host, agent))
 }
 
 /// Write a minimal allow-all rule YAML.

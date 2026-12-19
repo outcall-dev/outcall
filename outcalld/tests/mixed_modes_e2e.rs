@@ -5,10 +5,14 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+
+use common::DaemonGuard;
+
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -52,7 +56,7 @@ async fn spawn_daemon(
     agent_socket: &Path,
     rules_dir: &Path,
     no_proxy: bool,
-) -> Result<(Child, String, String)> {
+) -> Result<(DaemonGuard, String, String)> {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_outcalld"));
     cmd.env("RUST_LOG", "outcalld=warn")
         .arg("--socket")
@@ -105,7 +109,7 @@ async fn spawn_daemon(
 
     let host = host_socket.to_string_lossy().to_string();
     let agent = agent_socket.to_string_lossy().to_string();
-    Ok((child, host, agent))
+    Ok((DaemonGuard(child), host, agent))
 }
 
 // ── Test: proxy mode uses SNI peek (no decryption) ───────────────────────────
