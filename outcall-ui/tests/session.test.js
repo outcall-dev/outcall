@@ -13,6 +13,11 @@ class FakeElement {
     this.hidden = false;
     this.dataset = {};
     this.children = [];
+    this.listeners = new Map();
+  }
+
+  addEventListener(name, callback) {
+    this.listeners.set(name, callback);
   }
 
   append(...children) {
@@ -29,7 +34,7 @@ class FakeElement {
   }
 }
 
-function dashboardHarness() {
+function dashboardHarness(options = {}) {
   const elements = new Map();
   const bindReplacement = (element, id) => {
     element.id = id;
@@ -59,7 +64,12 @@ function dashboardHarness() {
   const document = {
     addEventListener() {},
     createElement: (tagName) => new FakeElement(tagName),
-    getElementById: (id) => elements.get(id) || null,
+    getElementById: (id) => {
+      if (!elements.has(id) && options.createMissingElements) {
+        elements.set(id, bindReplacement(new FakeElement(), id));
+      }
+      return elements.get(id) || null;
+    },
     querySelectorAll: () => [],
   };
   const window = {
@@ -73,9 +83,9 @@ function dashboardHarness() {
       return intervals.length;
     },
   };
-  const fetch = (url, options) => {
-    fetchCalls.push({ url, options });
-    return new Promise(() => {});
+  const fetch = (url, fetchOptions) => {
+    fetchCalls.push({ url, options: fetchOptions });
+    return options.respond ? Promise.resolve(options.respond(url)) : new Promise(() => {});
   };
 
   const context = vm.createContext({
@@ -118,4 +128,46 @@ test("a token fragment added after initial load activates one dashboard session"
 
   assert.equal(harness.location.hash, "");
   assert.equal(harness.intervals.length, 1);
+});
+
+function daemonResponse(url) {
+  const data = {
+    "/api/v1/bridge": { up: true, name: "outcall0", nftables_active: true },
+    "/api/v1/dns": { running: false },
+    "/api/v1/proxy": { running: false },
+    "/api/v1/networks": [],
+    "/api/v1/containers": [],
+    "/api/v1/rules/active": [],
+    "/api/v1/rules": [],
+    "/api/v1/requests/rules": [{ id: "req-1", container_id: "agent", rule_file: "rules: []" }],
+    "/api/v1/dns/cache?entries=true": { entries: [], stats: {} },
+  }[url];
+  return { ok: true, status: 200, json: async () => ({ success: true, data }) };
+}
+
+function findTag(element, tagName) {
+  if (element.tagName === tagName) return element;
+  for (const child of element.children || []) {
+    const found = findTag(child, tagName);
+    if (found) return found;
+  }
+  return null;
+}
+
+test("polling keeps an open rule-request review open", async () => {
+  const harness = dashboardHarness({ createMissingElements: true, respond: daemonResponse });
+  harness.location.hash = "#token=session-token";
+  harness.events.get("hashchange")();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const details = findTag(harness.elements.get("requests-body"), "DETAILS");
+  assert.ok(details, "pending request should render a YAML review");
+  details.open = true;
+  details.listeners.get("toggle")?.();
+
+  harness.intervals[0].callback();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const after = findTag(harness.elements.get("requests-body"), "DETAILS");
+  assert.equal(after.open, true);
 });
