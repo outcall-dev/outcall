@@ -1,12 +1,11 @@
 version: "1"
-# Belt-and-braces: deny any rule evaluation where the resolved IP is
-# private/loopback/link-local. The bridge already drops these at the
-# L3 layer, but a named rule gives us a counter and a log signal
-# when something *tries*.
+# Belt-and-braces: block requests to private, loopback and link-local IP
+# literals with a named, logged rule. outcalld already drops restricted
+# addresses in DNS answers and proxy dials; this rule makes the attempt
+# visible.
 #
-# NOTE: at the time of writing, the DNS filter only warns on private
-# IP responses (audit H-2). When that's fixed to filter responses,
-# this rule becomes the audit trail.
+# network.ip is set only when the destination is an IP literal (for
+# example CONNECT 10.0.0.5:443); hostnames are not resolved for rules.
 rules:
   - id: deny-private-network-egress
     description: "Agent must not connect to private/loopback/link-local IPs"
@@ -22,10 +21,23 @@ rules:
         network.ip.startsWith("172.17.") ||
         network.ip.startsWith("172.18.") ||
         network.ip.startsWith("172.19.") ||
-        network.ip.startsWith("172.2") ||
+        network.ip.startsWith("172.20.") ||
+        network.ip.startsWith("172.21.") ||
+        network.ip.startsWith("172.22.") ||
+        network.ip.startsWith("172.23.") ||
+        network.ip.startsWith("172.24.") ||
+        network.ip.startsWith("172.25.") ||
+        network.ip.startsWith("172.26.") ||
+        network.ip.startsWith("172.27.") ||
+        network.ip.startsWith("172.28.") ||
+        network.ip.startsWith("172.29.") ||
         network.ip.startsWith("172.30.") ||
         network.ip.startsWith("172.31.") ||
-        network.ip.startsWith("192.168.")
+        network.ip.startsWith("192.168.") ||
+        network.ip == "::1" ||
+        network.ip.startsWith("fc") ||
+        network.ip.startsWith("fd") ||
+        network.ip.startsWith("fe80:")
       )
     action: block
     log: true

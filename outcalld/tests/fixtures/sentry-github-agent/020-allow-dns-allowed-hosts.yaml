@@ -5,9 +5,8 @@ version: "1"
 # Adjust the apt mirror hostname to your distro/region. The example uses
 # Ubuntu archives; substitute your private mirror as appropriate.
 #
-# Definitions use YAML folded scalars (>) so newlines collapse to spaces
-# before reaching the CEL parser. Plain literals (|) preserve newlines
-# and break CEL parsing.
+# Definitions use YAML folded scalars (>-) so each expands to a single
+# line when it is substituted into a condition.
 definitions:
   is_sentry_host: >-
     dns.query == "sentry.io" ||
@@ -40,9 +39,12 @@ rules:
     condition: '$is_github_host'
     action: allow
 
+  # direct_ip: the daemon inserts an nftables accept for each address this
+  # lookup returns, scoped to the requesting container and ports 80/443.
+  # Scope it to the agent that needs it.
   - id: allow-dns-apt-mirror
-    description: "DNS for the apt mirror"
-    condition: '$is_apt_mirror_host'
+    description: "DNS and direct apt access for the sentry agent"
+    condition: 'agent.name == "agent-sentry-bot" && $is_apt_mirror_host'
     action: allow
     egress:
       mode: direct_ip
