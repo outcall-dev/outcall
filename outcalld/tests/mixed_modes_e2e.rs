@@ -53,7 +53,7 @@ async fn spawn_daemon(
     rules_dir: &Path,
     no_proxy: bool,
 ) -> Result<(Child, String, String)> {
-    let mut cmd = Command::new("outcalld");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_outcalld"));
     cmd.env("RUST_LOG", "outcalld=warn")
         .arg("--socket")
         .arg(host_socket.as_os_str())

@@ -38,7 +38,7 @@ rules:
     let agent_sock = tmp.path().join("agent.sock");
 
     // Spawn daemon without CA flags.
-    let mut cmd = Command::new("outcalld");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_outcalld"));
     cmd.env("RUST_LOG", "outcalld=warn")
         .arg("--socket")
         .arg(host_sock.as_os_str())
@@ -83,7 +83,7 @@ rules:
     let host_sock = tmp.path().join("host.sock");
     let agent_sock = tmp.path().join("agent.sock");
 
-    let mut cmd = Command::new("outcalld");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_outcalld"));
     cmd.env("RUST_LOG", "outcalld=warn")
         .arg("--socket")
         .arg(host_sock.as_os_str())

@@ -32,6 +32,11 @@ fn read_http_response(sock: &mut UnixStream) -> String {
     buf
 }
 
+/// Return the status code from a raw HTTP response's status line.
+fn http_status(response: &str) -> Option<u16> {
+    response.split_whitespace().nth(1)?.parse().ok()
+}
+
 /// Return the response body portion from a raw HTTP response.
 fn http_body(response: &str) -> &str {
     if let Some((_, body)) = response.split_once("\r\n\r\n") {
@@ -66,7 +71,7 @@ async fn spawn_daemon(
     // Capture stderr so the readiness probe can surface the daemon's
     // exit reason if it dies before binding. Silent failure here
     // surfaces as "connect: ENOENT" later, with no clue why.
-    let mut cmd = Command::new("outcalld");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_outcalld"));
     cmd.env("RUST_LOG", "outcalld=warn")
         .arg("--socket")
         .arg(host_socket.as_os_str())
@@ -79,7 +84,7 @@ async fn spawn_daemon(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .context("failed to spawn outcalld (binary not on PATH?)")?;
+        .context("failed to spawn outcalld")?;
 
     // Poll for both socket files to appear. The previous 300ms flat
     // sleep was too short on cold CI runners AND swallowed the actual
@@ -169,24 +174,18 @@ async fn agent_checkin_unknown_pid_returns_403() {
         .await
         .expect("daemon spawned");
 
-    // POST with no body — daemon extracts PID from SO_PEERCR
+    // Send the same `{}` body the shim sends; the daemon identifies the
+    // caller from SO_PEERCRED, not from the request.
     let mut sock = UnixStream::connect(&agent).expect("connect");
-    let request =
-        "POST /v1/checkin HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    let request = http_json_post("/v1/checkin", "{}");
     sock.write_all(request.as_bytes()).expect("send");
     let response = read_http_response(&mut sock);
-    let resp: Option<ApiResponse<CheckinData>> = serde_json::from_str(http_body(&response)).ok();
-
-    // Daemon may be in degraded Docker mode (no real Docker) — unknown PID
-    // is always rejected, whether Docker is present or not.
-    if let Some(resp) = resp {
-        assert!(
-            !resp.success,
-            "unknown PID should be rejected, got success response"
-        );
-    }
-    // If socket isn't up yet, that's also acceptable to assert on.
-    // The key assertion is: either 403 OR connection refused (daemon not ready).
+    // The test process is not a managed container, so check-in is refused
+    // whether or not Docker is available to the daemon.
+    assert_eq!(http_status(&response), Some(403), "response: {response}");
+    let resp: ApiResponse<CheckinData> =
+        serde_json::from_str(http_body(&response)).expect("JSON error body");
+    assert!(!resp.success, "unknown PID was checked in: {response}");
 
     daemon.kill().expect("daemon kill");
 }
@@ -222,11 +221,10 @@ async fn agent_permissions_check_no_token_returns_401() {
     let response = read_http_response(&mut sock);
 
     // Should get a 401 UNAUTHORIZED response
-    assert!(
-        response.contains("401")
-            || response.contains("unauthorized")
-            || response.contains("invalid"),
-        "expected 401 for missing token, got: {response}",
+    assert_eq!(
+        http_status(&response),
+        Some(401),
+        "expected 401 for missing token, got: {response}"
     );
 
     daemon.kill().expect("daemon kill");
@@ -257,11 +255,10 @@ async fn agent_rule_request_submit_no_token_returns_401() {
     sock.write_all(request.as_bytes()).expect("send");
     let response = read_http_response(&mut sock);
 
-    assert!(
-        response.contains("401")
-            || response.contains("unauthorized")
-            || response.contains("invalid"),
-        "expected 401 for missing token, got: {response}",
+    assert_eq!(
+        http_status(&response),
+        Some(401),
+        "expected 401 for missing token, got: {response}"
     );
 
     daemon.kill().expect("daemon kill");
