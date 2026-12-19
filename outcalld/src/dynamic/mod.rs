@@ -68,6 +68,9 @@ struct DynamicRuleRecord {
 struct DynState {
     /// container_name → list of active rules for that container.
     rules: HashMap<String, Vec<DynamicRuleRecord>>,
+    /// Set by shutdown. The base table outlives the daemon, so no rule may be
+    /// inserted once shutdown has flushed the tracked ones.
+    closed: bool,
 }
 
 // ── DynamicRuleManager ────────────────────────────────────────────────────────
@@ -105,6 +108,7 @@ impl DynamicRuleManager {
         let mgr = Arc::new(Self {
             state: Mutex::new(DynState {
                 rules: HashMap::new(),
+                closed: false,
             }),
             docker: docker.clone(),
             nft,
@@ -274,6 +278,9 @@ impl DynamicRuleManager {
         protocol: Option<&str>,
         port: Option<u16>,
     ) -> Result<u64> {
+        if state.closed {
+            anyhow::bail!("outcalld is shutting down; dynamic rules are no longer accepted");
+        }
         let error = match self.nft.insert(src_ip, dst_ip, protocol, port).await {
             Ok(handle) => return Ok(handle),
             Err(error) if error.downcast_ref::<nft::InsertRejected>().is_some() => {
@@ -490,6 +497,9 @@ impl DynamicRuleManager {
         self.event_task
             .shutdown(Duration::from_secs(10), "dynamic rule watcher")
             .await;
+        // Host API connections still in flight finish after the listener
+        // stops; refuse their inserts so none lands after the final flush.
+        self.state.lock().await.closed = true;
         self.flush_all().await
     }
 }
@@ -676,6 +686,32 @@ mod tests {
             .unwrap_err();
         drop(state);
         (error, manager)
+    }
+
+    #[tokio::test]
+    async fn no_rule_is_inserted_after_shutdown() {
+        let nft = Arc::new(MockNftController {
+            fail_delete: false,
+            fail_reset: false,
+            reset_count: AtomicUsize::new(0),
+        });
+        let manager = manager_with_mock(nft);
+        seed_rule(&manager, "agent", 10).await;
+        assert_eq!(manager.shutdown().await.unwrap().removed, 1);
+
+        let mut state = manager.state.lock().await;
+        let result = manager
+            .insert_or_fail_closed(
+                &mut state,
+                "10.200.0.2".parse().unwrap(),
+                "1.1.1.1",
+                Some("tcp"),
+                Some(443),
+            )
+            .await;
+        drop(state);
+        assert!(result.unwrap_err().to_string().contains("shutting down"));
+        assert!(manager.list_rules().await.is_empty());
     }
 
     #[tokio::test]
