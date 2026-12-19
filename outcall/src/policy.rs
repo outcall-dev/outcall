@@ -31,10 +31,36 @@ pub fn allow(project_dir: &Path, recipe: &Recipe, target: &str) -> Result<Policy
     let secure_path = secure_rule_path(project_dir, recipe, true)?
         .context("created rule directory must exist")?;
     let mut document = load_rule_document(&secure_path, recipe.rules)?;
-    let (rule_id, rule) = policy_rule(project_dir, recipe, target)?;
+    let (mut rule_id, mut rule) = policy_rule(project_dir, recipe, target)?;
+    let host_rule = normalize_host(target).is_ok() && !is_named_target(recipe, target);
 
     let rules = rules_mut(&mut document)?;
-    if rules
+    if host_rule {
+        // Host ids replace dots with dashes, so foo.bar.com and foo-bar.com
+        // (or tool.x and the tool:x resource) share one. Match host grants on
+        // their condition and give a host whose id is taken a numbered id.
+        let condition = string_field(&rule, "condition");
+        if let Some(existing) = rules
+            .iter()
+            .find(|existing| string_field(existing, "condition") == condition)
+        {
+            return Ok(PolicyChange {
+                path,
+                rule_id: rule_id_of(existing).unwrap_or(rule_id),
+                changed: false,
+            });
+        }
+        let base = rule_id.clone();
+        let mut suffix = 2;
+        while rules
+            .iter()
+            .any(|existing| rule_id_of(existing).as_deref() == Some(&rule_id))
+        {
+            rule_id = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        set_rule_id(&mut rule, &rule_id);
+    } else if rules
         .iter()
         .any(|existing| rule_id_of(existing).as_deref() == Some(&rule_id))
     {
@@ -247,6 +273,25 @@ fn rules_mut(document: &mut Value) -> Result<&mut Vec<Value>> {
         .context("rule document rules field must be a YAML sequence")
 }
 
+fn is_named_target(recipe: &Recipe, target: &str) -> bool {
+    recipe
+        .policy_templates
+        .iter()
+        .any(|template| template.name == target)
+        || target
+            .split_once(':')
+            .is_some_and(|(kind, _)| matches!(kind, "tool" | "file"))
+}
+
+fn set_rule_id(rule: &mut Value, id: &str) {
+    if let Some(mapping) = rule.as_mapping_mut() {
+        mapping.insert(
+            Value::String("id".to_string()),
+            Value::String(id.to_string()),
+        );
+    }
+}
+
 fn rule_id_of(rule: &Value) -> Option<String> {
     string_field(rule, "id")
 }
@@ -296,6 +341,49 @@ mod tests {
 
         let repeated = allow(&project, recipe, "api.sentry.io").unwrap();
         assert!(!repeated.changed);
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn hosts_that_share_a_rule_id_both_get_a_grant() {
+        let project = temp_project("id-collision");
+        let recipe = get_recipe("codex").unwrap();
+        init_recipe(&project, recipe, false).unwrap();
+
+        let dotted = allow(&project, recipe, "foo.bar.com").unwrap();
+        let dashed = allow(&project, recipe, "foo-bar.com").unwrap();
+        assert!(dotted.changed);
+        assert!(
+            dashed.changed,
+            "foo-bar.com was reported as already allowed"
+        );
+        assert_ne!(dotted.rule_id, dashed.rule_id);
+
+        let rules = std::fs::read_to_string(rule_path(&project, recipe)).unwrap();
+        assert!(rules.contains(r#"dns.query == "foo.bar.com""#));
+        assert!(rules.contains(r#"dns.query == "foo-bar.com""#));
+
+        let again = allow(&project, recipe, "https://foo-bar.com").unwrap();
+        assert!(!again.changed);
+        assert_eq!(again.rule_id, dashed.rule_id);
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn host_named_like_a_resource_rule_gets_its_own_grant() {
+        let project = temp_project("resource-collision");
+        let recipe = get_recipe("codex").unwrap();
+        init_recipe(&project, recipe, false).unwrap();
+        let path = rule_path(&project, recipe);
+        let mut rules = std::fs::read_to_string(&path).unwrap();
+        rules.push_str(
+            "  - id: codex-host-tool-chrome-mcp\n    condition: run.tool == \"host.tool.chrome-mcp\"\n    action: allow\n",
+        );
+        std::fs::write(&path, rules).unwrap();
+
+        let change = allow(&project, recipe, "tool.chrome-mcp").unwrap();
+        assert!(change.changed);
+        assert_eq!(change.rule_id, "codex-host-tool-chrome-mcp-2");
         let _ = std::fs::remove_dir_all(project);
     }
 
